@@ -24,6 +24,9 @@ test_exp/write_focus1d_pdf.py
 test_exp/write_focus_extra_pdf.py
 test_exp/write_1d_cifar_pdf.py
 test_exp/write_cifar_fid_pdf.py
+test_exp/write_prescreen1d_pdf.py
+test_exp/write_cifar_tier1_pdf.py
+test_exp/write_cifar_new_pdf.py
 test_exp/oracle/
 test_exp/quad/
 test_exp/unif/

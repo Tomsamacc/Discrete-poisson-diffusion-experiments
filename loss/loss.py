@@ -148,8 +148,8 @@ def _log_pois_count(k, rate):
 
 
 def kernel_nll(kind, k, h, m1, m2, m3=None):
-    m1 = m1.reshape(-1).double()
-    m2 = m2.reshape(-1).double()
+    m1 = m1.reshape(-1).double().clamp(0, 1e6)
+    m2 = m2.reshape(-1).double().clamp(0, 1e8)
     hh = h.reshape(-1).double()
     if hh.numel() == 1:
         hh = hh.expand(m1.shape[0])
@@ -170,15 +170,16 @@ def kernel_nll(kind, k, h, m1, m2, m3=None):
             + kk * hs.clamp_min(1e-12).log()
             - (kk + r) * torch.log1p(hs)
         )
-        return -torch.where(thin, pois, log_nb)
+        nll = -torch.where(thin, pois, log_nb)
+        return torch.nan_to_num(nll, nan=100.0, posinf=100.0, neginf=100.0)
     if kind != "twopois":
         raise ValueError(kind)
     if m3 is None:
         raise ValueError("twopois kernel nll needs m3")
-    m3 = m3.reshape(-1).double()
+    m3 = m3.reshape(-1).double().clamp(-1e8, 1e8)
     c3 = m3 - 3.0 * m1 * m2 + 2.0 * m1.pow(3)
-    sigma = v.sqrt()
-    g = c3 / sigma.pow(3).clamp_min(1e-12)
+    sigma = v.sqrt().clamp(0, 1e3)
+    g = (c3 / sigma.pow(3).clamp_min(1e-3)).clamp(-30, 30)
     w_raw = 0.5 * (1.0 + g / (g.square() + 4.0).sqrt())
     w = w_raw.clamp(1e-4, 1.0 - 1e-4)
     x1 = m1 - sigma * ((1.0 - w) / w).sqrt()
@@ -194,7 +195,8 @@ def kernel_nll(kind, k, h, m1, m2, m3=None):
         ),
         dim=0,
     )
-    return -torch.where(fallback, pois, log_mix)
+    nll = -torch.where(fallback, pois, log_mix)
+    return torch.nan_to_num(nll, nan=100.0, posinf=100.0, neginf=100.0)
 
 
 def reduced_bregman(y, mu):
@@ -308,8 +310,10 @@ def higher_moment_maps(pred, z, gamma, param, gmin=1e-2, prior=None):
     n_head = int(pred.shape[1])
     m = torch.empty(pred.shape[0], n_head, dtype=torch.float64, device=pred.device)
     s = torch.empty_like(m)
-    m[:, 0] = torch.nn.functional.softplus(pred[:, 0])
-    s[:, 0] = m[:, 0]
+    m1_out = torch.nn.functional.softplus(pred[:, 0])
+    m[:, 0] = m1_out
+    s[:, 0] = m1_out
+    m2_out = None
     log_D = torch.zeros_like(z)
     for k in range(1, n_head + 1):
         log_D = log_D + (z + float(k)).clamp_min(1e-12).log()
@@ -331,12 +335,11 @@ def higher_moment_maps(pred, z, gamma, param, gmin=1e-2, prior=None):
             mk = sp.pow(float(k))
             sk = (float(k) * sp.log() - log_c).exp()
         elif param == "var_gap":
-            m1 = m[:, 0]
             if k == 2:
-                mk = m1.square() + torch.nn.functional.softplus(a)
+                mk = m1_out.square() + torch.nn.functional.softplus(a)
+                m2_out = mk
             else:
-                m2 = m[:, 1]
-                lower = m2.square() / m1.clamp_min(1e-8)
+                lower = m2_out.square() / m1_out.clamp_min(1e-8)
                 mk = lower + torch.nn.functional.softplus(a)
             sk = (mk.clamp_min(1e-12).log() - log_c).exp()
         else:

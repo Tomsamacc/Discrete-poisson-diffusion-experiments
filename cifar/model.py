@@ -29,15 +29,17 @@ def net_input(z, gamma, gmin):
 
 
 class CifarPoissonNet(nn.Module):
-    def __init__(self, n_heads, gmin):
+    def __init__(self, n_heads, gmin, size=32):
         super().__init__()
         self.gmin = float(gmin)
+        self.size = int(size)
+        attn = (2, 4, 8) if self.size >= 64 else (2, 4)
         self.backbone = UNetModel(
             in_channels=3,
             model_channels=128,
             out_channels=128,
             num_res_blocks=3,
-            attention_resolutions=(2, 4),
+            attention_resolutions=attn,
             dropout=0.3,
             channel_mult=(1, 2, 2, 2),
             num_heads=4,
@@ -60,3 +62,8 @@ class CifarPoissonNet(nn.Module):
         zin, logg = net_input(z, gamma, self.gmin)
         feat = self.backbone(zin, logg)
         return torch.stack([head(feat) for head in self.heads], dim=1)
+
+    def forward_x0(self, state, snr):
+        logsnr = snr.reshape(-1).float().clamp_min(self.gmin).log()
+        feat = self.backbone(state, logsnr)
+        return torch.sigmoid(self.heads[0](feat))

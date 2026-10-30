@@ -309,10 +309,14 @@ def nb_gap(m, v, h):
     v_safe = v.clamp_min(0.0)
     thin = (m <= 0) | (v_safe <= 1e-8 * m_safe)
     r = (m_safe * m_safe / v_safe.clamp_min(1e-12)).clamp(1e-4, 1e6)
-    scale = (v_safe / m_safe).clamp_min(1e-12)
-    xg = torch.distributions.Gamma(r, 1.0 / scale).sample()
+    scale = (v_safe / m_safe).clamp(1e-6, 1e3)
+    rate = (1.0 / scale).clamp(1e-6, 1e6)
+    ok = (~thin) & torch.isfinite(r) & torch.isfinite(rate) & torch.isfinite(m) & torch.isfinite(v)
+    r = torch.where(ok, r, torch.ones_like(r))
+    rate = torch.where(ok, rate, torch.ones_like(rate))
+    xg = torch.distributions.Gamma(r, rate).sample()
     nb = torch.poisson((h * xg).clamp_min(0.0))
-    return torch.where(thin, pois, nb)
+    return torch.where(ok & torch.isfinite(nb), nb, pois)
 
 
 @torch.no_grad()

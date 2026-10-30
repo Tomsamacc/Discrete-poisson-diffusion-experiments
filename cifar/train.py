@@ -14,7 +14,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from cifar.losses import consistency_penalty, data_terms, load_split, q_sample
+from cifar.losses import consistency_penalty, data_terms, load_split, moment_identity_loss, q_sample
 from cifar.model import CifarPoissonNet, net_input
 from cifar.variants import rows_for
 from loss.oracle import BIN_LABELS, gamma_bin_index
@@ -90,7 +90,7 @@ def init_heads(model, spec, m1, m2, m3):
         model.heads[1].bias.data.fill_(b2)
         model.heads[2].bias.data.fill_(b3)
         return
-    if param == "valid_shape":
+    if param in ("valid_shape", "valid_shape_sg"):
         return
     if param == "root_moment":
         if link == "bounded":
@@ -108,6 +108,29 @@ def init_heads(model, spec, m1, m2, m3):
             model.heads[2].bias.data.fill_(_positive_bias(m3, link))
         return
     raise ValueError(param)
+
+
+def apply_freeze(model, spec):
+    for name in spec.get("freeze") or []:
+        if name == "trunk":
+            for q in model.backbone.parameters():
+                q.requires_grad_(False)
+        elif name.startswith("h"):
+            for q in model.heads[int(name[1:])].parameters():
+                q.requires_grad_(False)
+
+
+def make_opt(model, spec, args):
+    groups = []
+    trunk = [q for q in model.backbone.parameters() if q.requires_grad]
+    heads = [q for h in model.heads for q in h.parameters() if q.requires_grad]
+    if trunk:
+        groups.append({"params": trunk, "lr": float(args.lr) * float(spec.get("trunk_lr", 1.0))})
+    if heads:
+        groups.append({"params": heads, "lr": float(args.lr)})
+    if not groups:
+        raise SystemExit("no trainable parameters")
+    return torch.optim.Adam(groups, lr=args.lr, betas=(args.beta1, args.beta2))
 
 
 def ema_copy(model):
@@ -192,34 +215,50 @@ def bucket_means(buckets):
     return out
 
 
-def sample_t(n, t_eps, device):
-    return torch.rand(n, device=device) * (1.0 - float(t_eps)) + float(t_eps)
+def sample_t(n, t_eps, device, mode="uniform", power=2.0, steps=100):
+    u = torch.rand(n, device=device) * (1.0 - float(t_eps)) + float(t_eps)
+    if mode == "uniform":
+        return u
+    if mode == "power":
+        return u.pow(float(power))
+    if mode == "discrete":
+        k = torch.randint(1, int(steps) + 1, (n,), device=device).float()
+        return (k / float(steps)).pow(float(power)).clamp_min(float(t_eps))
+    raise ValueError(mode)
 
 
 @torch.no_grad()
-def evaluate(model, loader, spec, lbd, steps, gmin, t_eps, device):
+def evaluate(model, loader, spec, lbd, steps, gmin, t_eps, device, train_gamma="uniform", train_power=2.0, train_steps=100):
     was = model.training
     model.eval()
     total = 0.0
     l1 = 0.0
+    id_total = 0.0
     n = 0
     buckets = new_buckets()
     l1_buckets = new_buckets()
     for (x,) in loader:
         x = x.to(device, non_blocking=True)
-        t = sample_t(x.shape[0], t_eps, device)
+        t = sample_t(x.shape[0], t_eps, device, train_gamma, train_power, train_steps)
         z, gamma = q_sample(x, t, lbd)
         pred = model(z, gamma)
         terms = data_terms(pred, x, z, gamma, t, spec, lbd, steps, gmin)
+        loss = terms["loss"]
+        lam_id = float(spec.get("id_lam") or 0.0)
+        id_term = loss.new_zeros(())
+        if lam_id > 0.0:
+            id_term = moment_identity_loss(model, z, gamma, pred, spec, gmin)
+            loss = loss + lam_id * id_term
         bs = int(x.shape[0])
-        total += float(terms["loss"]) * bs
+        total += float(loss) * bs
         l1 += float(terms["l1"]) * bs
+        id_total += float(id_term) * bs
         n += bs
         add_buckets(buckets, terms["per"], gamma)
         add_buckets(l1_buckets, terms["l1_per"], gamma)
     if was:
         model.train()
-    return total / n, l1 / n, bucket_means(buckets), bucket_means(l1_buckets)
+    return total / n, l1 / n, bucket_means(buckets), bucket_means(l1_buckets), id_total / n
 
 
 def train_epoch(model, ema, opt, loader, spec, args, device, step, show_zin, grad_path):
@@ -230,7 +269,16 @@ def train_epoch(model, ema, opt, loader, spec, args, device, step, show_zin, gra
     zin_stat = None
     for (x,) in loader:
         x = x.to(device, non_blocking=True)
-        t = sample_t(x.shape[0], args.t_eps, device)
+        if spec.get("freeze") and "trunk" in spec["freeze"]:
+            model.backbone.eval()
+        t = sample_t(
+            x.shape[0],
+            args.t_eps,
+            device,
+            args.train_gamma,
+            args.train_power,
+            args.train_steps,
+        )
         z, gamma = q_sample(x, t, args.lbd)
         if show_zin and zin_stat is None:
             zin, _ = net_input(z, gamma, args.t_eps * args.lbd)
@@ -249,6 +297,9 @@ def train_epoch(model, ema, opt, loader, spec, args, device, step, show_zin, gra
             with open(grad_path, "a") as f:
                 f.write(json.dumps(rec) + "\n")
         loss = terms["loss"]
+        lam_id = float(spec.get("id_lam") or 0.0)
+        if lam_id > 0.0:
+            loss = loss + lam_id * moment_identity_loss(model, z, gamma, pred, spec, args.t_eps * args.lbd)
         alpha = float(spec.get("distill_alpha") or 0.0)
         teacher = getattr(args, "teacher", None)
         if alpha > 0.0 and teacher is not None and pred.shape[1] >= 3:
@@ -277,6 +328,9 @@ def train_epoch(model, ema, opt, loader, spec, args, device, step, show_zin, gra
             continue
         streak = 0
         loss.backward()
+        betas = (spec.get("beta2"), spec.get("beta3"))
+        if any(b is not None and abs(float(b)) < 1e-8 for b in betas):
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         for mod in held:
             mod.train()
         opt.step()
@@ -335,6 +389,9 @@ def main():
     p.add_argument("--beta1", type=float, default=0.9)
     p.add_argument("--beta2", type=float, default=0.999)
     p.add_argument("--lbd", type=float, default=100.0)
+    p.add_argument("--train-gamma", default="uniform", choices=("uniform", "power", "discrete"))
+    p.add_argument("--train-power", type=float, default=2.0)
+    p.add_argument("--train-steps", type=int, default=100)
     p.add_argument("--t-eps", type=float, default=1e-4)
     p.add_argument("--ema", type=float, default=0.9999)
     p.add_argument("--seed", type=int, default=0)
@@ -350,6 +407,7 @@ def main():
     if args.index < 0 or args.index >= len(rows):
         raise SystemExit(f"index {args.index} outside 0..{len(rows) - 1} for {args.group}")
     spec = dict(rows[args.index])
+    spec["size"] = int(__import__("os").environ.get("IMG_SIZE", spec.get("size", 32)))
     out_dir = Path(args.out_root) / f"s{args.seed}" / spec["name"]
     out_dir.mkdir(parents=True, exist_ok=True)
     if (out_dir / "finished.json").is_file():
@@ -391,9 +449,9 @@ def main():
         num_workers=args.num_workers,
         pin_memory=True,
     )
-    model = CifarPoissonNet(spec["heads"], gmin).to(device)
+    model = CifarPoissonNet(spec["heads"], gmin, int(spec.get("size", 32))).to(device)
     if float(spec.get("distill_alpha") or 0.0) > 0.0:
-        teacher = CifarPoissonNet(1, gmin).to(device)
+        teacher = CifarPoissonNet(1, gmin, int(spec.get("size", 32))).to(device)
         blob = torch.load(spec["init"], map_location=device, weights_only=False)
         teacher.load_state_dict(blob["ema"])
         teacher.eval()
@@ -408,9 +466,13 @@ def main():
     if latest.is_file():
         blob = torch.load(latest, map_location=device, weights_only=False)
         model.load_state_dict(blob["model"])
-        opt = torch.optim.Adam(model.parameters(), lr=args.lr, betas=(args.beta1, args.beta2))
-        opt.load_state_dict(blob["opt"])
-        ema = CifarPoissonNet(spec["heads"], gmin).to(device)
+        apply_freeze(model, spec)
+        opt = make_opt(model, spec, args)
+        try:
+            opt.load_state_dict(blob["opt"])
+        except ValueError as exc:
+            print(f"optimizer reset from latest weights: {exc}", flush=True)
+        ema = CifarPoissonNet(spec["heads"], gmin, int(spec.get("size", 32))).to(device)
         ema.load_state_dict(blob["ema"])
         ema.eval()
         for q in ema.parameters():
@@ -431,21 +493,8 @@ def main():
                 if key in dst and tuple(dst[key].shape) == tuple(value.shape):
                     dst[key].copy_(value)
             model.load_state_dict(dst)
-        for name in spec.get("freeze") or []:
-            if name == "trunk":
-                for q in model.backbone.parameters():
-                    q.requires_grad_(False)
-            elif name.startswith("h"):
-                for q in model.heads[int(name[1:])].parameters():
-                    q.requires_grad_(False)
-        groups = []
-        trunk = [q for q in model.backbone.parameters() if q.requires_grad]
-        heads = [q for h in model.heads for q in h.parameters() if q.requires_grad]
-        if trunk:
-            groups.append({"params": trunk, "lr": float(args.lr) * float(spec.get("trunk_lr", 1.0))})
-        if heads:
-            groups.append({"params": heads, "lr": float(args.lr)})
-        opt = torch.optim.Adam(groups, lr=args.lr, betas=(args.beta1, args.beta2))
+        apply_freeze(model, spec)
+        opt = make_opt(model, spec, args)
         ema = ema_copy(model)
     if start_epoch > args.epochs:
         write_json(out_dir / "finished.json", {"reason": "epochs", "epoch": args.epochs, "best": best})
@@ -484,8 +533,18 @@ def main():
         if epoch % int(args.val_every) != 0 and epoch != args.epochs:
             print(f"epoch {epoch} train {tr:.6g}", flush=True)
             continue
-        val, val_l1, bins, l1_bins = evaluate(
-            ema, val_loader, spec, args.lbd, args.weight_steps, gmin, args.t_eps, device
+        val, val_l1, bins, l1_bins, val_id = evaluate(
+            ema,
+            val_loader,
+            spec,
+            args.lbd,
+            args.weight_steps,
+            gmin,
+            args.t_eps,
+            device,
+            args.train_gamma,
+            args.train_power,
+            args.train_steps,
         )
         if val < best:
             best = val
@@ -498,6 +557,7 @@ def main():
             "train": tr,
             "val": val,
             "val_l1": val_l1,
+            "val_id": val_id,
             "bad": bad,
             "best": best,
             "bins": bins,
@@ -506,7 +566,7 @@ def main():
         history.append(row)
         write_json(hist_path, history)
         print(
-            f"epoch {epoch} train {tr:.6g} val {val:.6g} val_l1 {val_l1:.6g} bad {bad} best {best:.6g}",
+            f"epoch {epoch} train {tr:.6g} val {val:.6g} val_l1 {val_l1:.6g} val_id {val_id:.6g} bad {bad} best {best:.6g}",
             flush=True,
         )
         save_latest(latest, model, ema, opt, epoch, step, best, bad, spec, args)

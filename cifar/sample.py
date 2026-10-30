@@ -51,11 +51,11 @@ def final_image(model, z, gamma, spec, gmin):
 
 
 @torch.no_grad()
-def generate(model, spec, n, kernel, steps, lbd, gmin, device, batch=8):
+def generate(model, spec, n, kernel, steps, lbd, gmin, device, batch=8, power=2.0):
     if int(spec["heads"]) == 1 and kernel != "poisson":
         raise ValueError("m1-only samples with poisson")
     kern = _kernels()
-    gammas = kern.make_gammas("quad", int(steps), 0.0, float(lbd), device, power=2.0)
+    gammas = kern.make_gammas("quad", int(steps), 0.0, float(lbd), device, power=float(power))
     hs = gammas[1:] - gammas[:-1]
     left = int(n)
     outs = []
@@ -73,7 +73,8 @@ def generate(model, spec, n, kernel, steps, lbd, gmin, device, batch=8):
     m_seen = 0
     while left > 0:
         b = min(int(batch), left)
-        z = torch.zeros(b, 3, 32, 32, device=device)
+        size = int(spec.get("size", 32))
+        z = torch.zeros(b, 3, size, size, device=device)
         image_fb = torch.zeros(b, device=device)
         image_n = 0
         for i in range(hs.numel()):
@@ -92,7 +93,7 @@ def generate(model, spec, n, kernel, steps, lbd, gmin, device, batch=8):
                 fb_sum += float(fb.sum())
                 fb_count += int(fb.numel())
             nxt = kern.step_from_moments(z.reshape(-1, 1), h, kernel, moms)
-            z = nxt.reshape(b, 3, 32, 32)
+            z = nxt.reshape(b, 3, size, size)
         g_last = gammas[-1].expand(b)
         zin = z / g_last.view(-1, 1, 1, 1)
         xhat = final_image(model, z, g_last, spec, gmin)

@@ -34,8 +34,10 @@ def cifar_maps(pred, z, gamma, param, link, gmin, prior=None):
     n_head = int(pred.shape[1])
     m = torch.empty(pred.shape[0], n_head, dtype=torch.float64, device=pred.device)
     s = torch.empty_like(m)
-    m[:, 0] = _unit(pred[:, 0], link)
-    s[:, 0] = m[:, 0]
+    m1_out = _unit(pred[:, 0], link)
+    m[:, 0] = m1_out
+    s[:, 0] = m1_out
+    m2_out = None
     log_d = torch.zeros_like(z)
     for k in range(1, n_head + 1):
         log_d = log_d + (z + float(k)).clamp_min(1e-12).log()
@@ -59,17 +61,18 @@ def cifar_maps(pred, z, gamma, param, link, gmin, prior=None):
         elif param == "direct_moment":
             mk = _unit(a, link)
             sk = (mk.clamp_min(1e-12).log() - log_c).exp()
-        elif param == "valid_shape":
+        elif param in ("valid_shape", "valid_shape_sg"):
             q = torch.sigmoid(a)
-            m1 = m[:, 0]
+            base = m1_out.detach() if param == "valid_shape_sg" else m1_out
             if k == 2:
-                mk = m1.square() + (m1 - m1.square()).clamp_min(0) * q
+                span = (base - base.square()).clamp_min(0)
+                mk = base.square() + span * q
+                m2_out = mk
             else:
-                m2 = m[:, 1]
-                tiny = m1 < 1e-4
-                lower = m2.square() / m1.clamp_min(1e-4)
-                lower = torch.where(tiny, torch.zeros_like(m2), lower.clamp(max=m2))
-                mk = lower + (m2 - lower).clamp_min(0) * q
+                tiny_m = base < 1e-4
+                lower = m2_out.square() / base.clamp_min(1e-4)
+                lower = torch.where(tiny_m, torch.zeros_like(m2_out), torch.minimum(lower, m2_out))
+                mk = lower + (m2_out - lower).clamp_min(0) * q
             sk = (mk.clamp_min(1e-12).log() - log_c).exp()
         else:
             raise ValueError(param)
@@ -159,6 +162,17 @@ def _kernel_nll(m1, m2, m3, x, h, kind):
     return -(log_p.exp() * log_q).sum(1)
 
 
+def beta_loss(y, m, beta):
+    y = y.reshape(-1).double().clamp_min(0)
+    m = m.reshape(-1).double().clamp_min(1e-8)
+    b = float(beta)
+    if abs(b) < 1e-8:
+        return y / m + m.log()
+    if abs(b - 1.0) < 1e-8:
+        return full_bregman(y, m)
+    return (y.pow(b) + (b - 1.0) * m.pow(b) - b * y * m.pow(b - 1.0)) / (b * (b - 1.0))
+
+
 def data_terms(pred, x, z, gamma, t, spec, lbd, steps, gmin):
     x64 = x.reshape(-1).double().clamp_min(0)
     z64 = z.reshape(-1).double()
@@ -198,15 +212,27 @@ def data_terms(pred, x, z, gamma, t, spec, lbd, steps, gmin):
     m, s = cifar_maps(packed, z64, g64, spec["param"], spec["link"], float(gmin))
     n_head = int(m.shape[1])
     l1 = full_bregman(x64, m[:, 0])
-    if fam in ("hybrid_ratio", "hybrid_mixed"):
+    beta2 = spec.get("beta2", None)
+    beta3 = spec.get("beta3", None)
+    if fam == "hybrid_ratio":
         target = raw_ratio_targets(x64, z64, g64, n_head)
         l2 = full_bregman(target[:, 1], s[:, 1])
-        l3 = full_bregman(x64.pow(3), m[:, 2]) if fam == "hybrid_mixed" and n_head >= 3 else (
-            full_bregman(target[:, 2], s[:, 2]) if n_head >= 3 else None
-        )
+        if n_head < 3:
+            l3 = None
+        elif beta3 is None:
+            l3 = full_bregman(target[:, 2], s[:, 2])
+        else:
+            l3 = beta_loss(x64.pow(3), m[:, 2], beta3)
     elif fam == "hybrid_moment":
-        l2 = full_bregman(x64.square(), m[:, 1])
-        l3 = full_bregman(x64.pow(3), m[:, 2]) if n_head >= 3 else None
+        l2 = beta_loss(x64.square(), m[:, 1], 1.0 if beta2 is None else beta2)
+        l3 = beta_loss(x64.pow(3), m[:, 2], 1.0 if beta3 is None else beta3) if n_head >= 3 else None
+    elif fam == "hybrid_mixed":
+        if beta2 is None:
+            target = raw_ratio_targets(x64, z64, g64, n_head)
+            l2 = full_bregman(target[:, 1], s[:, 1])
+        else:
+            l2 = beta_loss(x64.square(), m[:, 1], beta2)
+        l3 = beta_loss(x64.pow(3), m[:, 2], 1.0 if beta3 is None else beta3) if n_head >= 3 else None
     else:
         raise ValueError(fam)
     l2_u = l2
@@ -300,6 +326,34 @@ def _run(model, z, gamma, need_grad):
         return model(zz, gg)
 
     return torch.utils.checkpoint.checkpoint(_fwd, z2, g2, use_reentrant=False)
+
+
+def moment_identity_loss(model, z, gamma, pred, spec, gmin):
+    n_head = int(pred.shape[1])
+    if n_head < 2:
+        return pred.new_zeros(())
+    b = int(z.shape[0])
+    pix = int(z[0].numel())
+    index = torch.randint(0, pix, (b,), device=z.device)
+    heads = _gather_heads(pred, index).double()
+    z_at = _gather_z(z, index).double()
+    g = gamma.reshape(-1).double()
+    m, _s = cifar_maps(heads, z_at, g, spec["param"], spec["link"], float(gmin))
+    link = spec["link"]
+
+    def m1_at(zz):
+        raw = model(zz, gamma)
+        return _unit(_gather_heads(raw, index)[:, 0].double(), link)
+
+    with torch.no_grad():
+        y2 = (m[:, 0] * m1_at(_shift(z, index, 1.0))).clamp_min(0)
+        y3 = None
+        if n_head >= 3:
+            y3 = (y2 * m1_at(_shift(z, index, 2.0))).clamp_min(0)
+    loss = full_bregman(y2, m[:, 1])
+    if y3 is not None:
+        loss = loss + full_bregman(y3, m[:, 2])
+    return loss.mean()
 
 
 def distill_loss(teacher, z, gamma, pred, spec, gmin, alpha):
