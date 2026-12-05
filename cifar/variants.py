@@ -171,6 +171,38 @@ A0_TIER1 = (
 )
 
 
+def head_ablation_rows():
+    """Same extra budget on the seed-0 mean checkpoint.
+
+    r1 continues mean-only training. r2 trains only the new moment heads.
+    r3 trains the trunk and all heads together.
+    """
+    base = A0_TIER1
+    return [
+        _focus("r1_mean_continue", "mean", "direct", 1, init=base, epochs=16),
+        _focus(
+            "r2_frozen_m23",
+            "hybrid_moment",
+            "root_moment",
+            3,
+            higher_only=True,
+            freeze=["trunk", "h0"],
+            init=base,
+            epochs=16,
+        ),
+        _focus(
+            "r3_joint",
+            "hybrid_moment",
+            "root_moment",
+            3,
+            higher_only=False,
+            freeze=[],
+            init=base,
+            epochs=16,
+        ),
+    ]
+
+
 def tier1_rows():
     fr = ["trunk", "h0"]
 
@@ -610,6 +642,8 @@ def rows_for(group):
         return img_matchh_rows()
     if group == "tier1":
         return tier1_rows()
+    if group == "head_ablation":
+        return head_ablation_rows()
     if group == "c100":
         return c100_rows()
     if group == "openm1":

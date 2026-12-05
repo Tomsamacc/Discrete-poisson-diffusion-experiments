@@ -7,15 +7,24 @@ venv/
 
 # data and checkpoints. Regenerate data with dataset/generate_1d.py
 data/
+datasets/
+**/datasets/
 *.pt
 *.pth
 *.ckpt
+*.npy
+*.npz
+*.h5
+*.hdf5
+*.loom
+*.csv
 
-# trained runs and sampled outputs. test_exp/*.py and test_exp/script stay tracked.
-# numbered reports are under pdf_files/; the builder stays local.
+# trained runs, caches, and sampled outputs
 experiments/
 pdf_files/
 runs/
+**/cache/
+**/.cache/
 test_exp/results/
 test_exp/write_nb_trunk_pdf.py
 test_exp/write_sweep1d_pdf.py
@@ -33,13 +42,32 @@ test_exp/unif/
 test_exp/sweep/
 test_exp/*.txt
 
-# samples / plots / logs
-*.npy
+# samples / plots / logs / reports
 *.png
 *.pdf
 *.log
+*.out
+*.jsonl
+*report*
+**/write_*pdf.py
+**/write_*report.py
+**/write_*.py
+
+# Cluster launchers stay on this machine.
 *.sbatch
-slurm-*.out
+**/*.sbatch
+slurm-*
+
+# Root shims and task lists. The runnable modules are under extra_experiments/.
+/bench/
+/count_round/
+/count_stability/
+cifar/lowsnr_401.py
+cifar/mean_invariance.py
+cifar/ddpm_fid.py
+cifar/fid_gap_tasks.txt
+cifar/lowsnr_401_tasks.txt
+extra_experiments/cifar/*.txt
 
 # keep code-side json out of runs; generated dumps
 **/args.json
@@ -53,5 +81,8 @@ slurm-*.out
 .vscode/
 *.swp
 
-# report
+# reports and local notes
 cursor_bug_fix.md
+**/*Report*
+**/*report*.txt
+**/*Plan*

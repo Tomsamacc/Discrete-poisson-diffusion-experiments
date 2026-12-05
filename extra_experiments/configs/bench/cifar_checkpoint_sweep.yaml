@@ -1,0 +1,28 @@
+schema_version: 1
+experiment:
+  name: cifar_kernel_screen
+  track: shared_joint_checkpoint
+  implementation_id: audited_v1_reference_eigh
+checkpoint:
+  path: /home/tomsama/scratch/Discrete-poisson-diffusion-experiments/experiments/cifar/free/s0/m23_moment_free/best_ema.pt
+data:
+  protocol: legacy_cifar60k_80_20
+  path: /home/tomsama/scratch/itdpdm/datasets/cifar10/split_80_20.npz
+sampling:
+  kernels:
+    - poisson
+    - nb
+    - twopois
+  gamma_max: 100.0
+  schedule: quadratic
+  power: 2.0
+  sample_steps:
+    - 20
+    - 100
+  decoder: terminal_mean
+  n_samples: 256
+  micro_batch: 8
+  sample_seed: 10000
+metrics:
+  protocol: shared_fid_smoke_v1
+  reference_id: cifar10_train_50000

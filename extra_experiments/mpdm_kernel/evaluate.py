@@ -1,0 +1,115 @@
+"""Same-checkpoint kernel evaluation. Finished files are skipped."""
+
+import numpy as np
+import torch
+
+from mpdm_kernel.analytic import sample_mixture
+from mpdm_kernel.grids import shifted_log_100_v1
+from mpdm_kernel.io import write_json
+from mpdm_kernel.metrics import clipped_image_metrics, wasserstein2
+from mpdm_kernel.models import ToyMoments
+from mpdm_kernel.sample import rollout
+from mpdm_kernel.spec import DENOISE_A, KERNELS, RUN
+
+
+def _summary_numbers(summary):
+    return {key: value for key, value in summary.items() if key != "steps"} | {"steps": summary["steps"]}
+
+
+def evaluate_toy(adapter, device, clock):
+    root = RUN / "toy" / adapter
+    reference, _component = sample_mixture(np.random.default_rng(1234), 2048)
+    finite = np.random.default_rng(1235).poisson(100.0 * reference) / 100.0
+    for seed in (0, 1, 2):
+        checkpoint = root / f"s{seed}" / "checkpoint_m3.pt"
+        if not checkpoint.is_file():
+            continue
+        model = ToyMoments().to(device)
+        model.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=False)["state_dict"])
+        model.eval()
+        for steps in (16, 32, 64, 128, 256, 512):
+            for kind in KERNELS:
+                if clock.stop_now():
+                    return
+                destination = root / f"s{seed}" / "eval" / f"N{steps}" / f"{kind}.json"
+                if destination.is_file():
+                    continue
+                generator = torch.Generator(device=device)
+                generator.manual_seed(10000 + int(steps) + 100 * int(seed) + {"poisson": 1, "nb": 2, "twopois": 3}[kind])
+                readouts, failed, summary = rollout(
+                    model, kind, shifted_log_100_v1(steps), 2048, (2,), adapter, generator, device=device
+                )
+                terminal = readouts["terminal"].detach().cpu().numpy()
+                state = readouts["state"].detach().cpu().numpy()
+                write_json(destination, {
+                    "w2_terminal_vs_prior": wasserstein2(terminal, reference, np.random.default_rng(4), 512),
+                    "w2_state_vs_prior": wasserstein2(state, reference, np.random.default_rng(5), 512),
+                    "w2_state_vs_finite_exposure": wasserstein2(state, finite, np.random.default_rng(6), 512),
+                    "failure_fraction": float(failed.mean()),
+                    "rollout": _summary_numbers(summary),
+                    "n": 2048,
+                })
+                print({"eval_toy": adapter, "seed": seed, "N": steps, "kernel": kind}, flush=True)
+
+
+def evaluate_image(adapter, seed, device, clock, steps=(128,)):
+    from mpdm_kernel.models import ImageMoments
+    from mpdm_kernel.prepare_brainweb import DATA, load_split
+
+    if not (DATA / "manifest.json").is_file():
+        print({"eval_image": "missing_manifest"}, flush=True)
+        return
+    root = DATA.parents[0] / adapter / f"s{seed}"
+    checkpoint = root / "checkpoint_m3.pt"
+    if not checkpoint.is_file():
+        return
+    data = load_split(DATA)
+    model = ImageMoments(float(data.manifest["train_mean"]), use_checkpoint=True).to(device)
+    model.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=False)["state_dict"])
+    model.eval()
+    observations = data.observations
+    for exposure in DENOISE_A:
+        observed = observations[f"test_a{int(exposure)}"]
+        truth = np.array(data.test)
+        for number in steps:
+            for kind in KERNELS:
+                if clock.stop_now():
+                    return
+                for readout in ("state", "last", "terminal"):
+                    destination = root / "eval" / f"a{int(exposure)}" / f"N{number}" / kind / f"{readout}.json"
+                    if destination.is_file():
+                        continue
+                destination_marker = root / "eval" / f"a{int(exposure)}" / f"N{number}" / kind / "completed.json"
+                if destination_marker.is_file():
+                    continue
+                collected = {name: [] for name in ("state", "last", "terminal")}
+                failed_count = 0
+                summary = None
+                for image_index in range(observed.shape[0]):
+                    for copy_index in range(observed.shape[1]):
+                        generator = torch.Generator(device=device)
+                        generator.manual_seed(20000 + number + 1000 * image_index + 10 * copy_index + {"poisson": 1, "nb": 2, "twopois": 3}[kind])
+                        observation = torch.as_tensor(observed[image_index, copy_index], dtype=torch.float32, device=device).view(1, 1, 256, 256)
+                        readouts, failed, summary = rollout(
+                            model,
+                            kind,
+                            shifted_log_100_v1(number),
+                            1,
+                            (1, 256, 256),
+                            adapter,
+                            generator,
+                            y=observation,
+                            exposure=float(exposure),
+                            device=device,
+                        )
+                        failed_count += int(failed.sum())
+                        for name in collected:
+                            collected[name].append(readouts[name].detach().cpu().numpy())
+                for name, pieces in collected.items():
+                    estimate = np.concatenate(pieces, axis=0)
+                    metrics = clipped_image_metrics(estimate, np.repeat(truth, observed.shape[1], axis=0))
+                    metrics["failure_count"] = failed_count
+                    metrics["rollout"] = _summary_numbers(summary)
+                    write_json(root / "eval" / f"a{int(exposure)}" / f"N{number}" / kind / f"{name}.json", metrics)
+                write_json(destination_marker, {"status": "completed", "n": int(observed.shape[0] * observed.shape[1])})
+                print({"eval_image": adapter, "seed": seed, "a": exposure, "N": number, "kernel": kind}, flush=True)

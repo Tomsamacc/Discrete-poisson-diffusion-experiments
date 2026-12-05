@@ -1,0 +1,45 @@
+{
+  "version": 2,
+  "supersedes": "pilot_criteria.json",
+  "written_at": "2026-12-01T23:09:00-05:00",
+  "pilot_2000_update_results_seen": false,
+  "job_status_when_written": "11248587 pending, no history.json",
+  "reason": "v1 treated long-tail totals, 10x prediction jumps, and a1_max>100 as hard failures. Those can occur for a legal posterior. Split numerical validity from statistical alerts. Original v1 file is unchanged.",
+  "dataset": "20newsgroups",
+  "seed": 0,
+  "train_mean_library": 96.03093512462436,
+  "rollout_paths": 32,
+  "rollout_seed": 20261201,
+  "corruption_bank_seed": 20261125,
+  "corruption_bank_size": 256,
+  "corruption_bank_split": "train",
+  "record_at_updates": [0, 250, 1000, 2000],
+  "pass_decision_update": 2000,
+  "validity_failure_if": {
+    "nonfinite_prediction_increment_or_state": true,
+    "negative_increment_on_pure_birth_sampler": true,
+    "any_coordinate_decreases": true
+  },
+  "statistical_alert_if": {
+    "a1_max_above": 100.0,
+    "decoded_total_above": 960.3093512462436,
+    "consecutive_a1_max_ratio_above": 10.0
+  },
+  "pass_requires": {
+    "validity_failure_fraction_T20": 0.0,
+    "validity_failure_fraction_T100": 0.0,
+    "prior_total_ratio_min": 0.5,
+    "prior_total_ratio_max": 2.0,
+    "per_word_mean_abs_error_max": 0.02,
+    "selection_score_strictly_below_constant_prior": true
+  },
+  "selection_metric": {
+    "mse_fixed": "fixed_scale_mse_on_train_corruption_bank",
+    "log_sp": "S_P_on_train_corruption_bank",
+    "mae": "reported, not used to choose",
+    "mmd": "not used",
+    "cross_config_loss_comparison": false,
+    "if_both_pass": "do_not_auto_start_higher_heads"
+  },
+  "failed_paths": "retained in the denominator; not dropped before the fraction is computed"
+}

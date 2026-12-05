@@ -39,14 +39,24 @@ def capture_rng():
     return blob
 
 
+def _cpu_byte(state):
+    state = state.detach().cpu().contiguous()
+    if state.dtype != torch.uint8:
+        state = state.to(dtype=torch.uint8)
+    if not isinstance(state, torch.ByteTensor):
+        state = torch.ByteTensor(state.numpy())
+    return state
+
+
 def restore_rng(blob):
     if not blob:
         return
     random.setstate(blob["py"])
     np.random.set_state(blob["np"])
-    torch.random.set_rng_state(blob["th"])
+    torch.random.set_rng_state(_cpu_byte(blob["th"]))
     if blob.get("cuda") is not None and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(blob["cuda"])
+        for index, state in enumerate(blob["cuda"]):
+            torch.cuda.set_rng_state(_cpu_byte(state), index)
 
 
 def softplus_inv(y):
@@ -400,6 +410,7 @@ def main():
     p.add_argument("--num-workers", type=int, default=0)
     p.add_argument("--data", default="/home/tomsama/scratch/itdpdm/datasets/cifar10/split_80_20.npz")
     p.add_argument("--out-root", default=str(_ROOT / "experiments" / "cifar"))
+    p.add_argument("--init", default="", help="override the row's init checkpoint; empty keeps the row")
     args = p.parse_args()
     if not torch.cuda.is_available():
         raise SystemExit("cuda required")
@@ -407,6 +418,8 @@ def main():
     if args.index < 0 or args.index >= len(rows):
         raise SystemExit(f"index {args.index} outside 0..{len(rows) - 1} for {args.group}")
     spec = dict(rows[args.index])
+    if args.init:
+        spec["init"] = args.init
     spec["size"] = int(__import__("os").environ.get("IMG_SIZE", spec.get("size", 32)))
     out_dir = Path(args.out_root) / f"s{args.seed}" / spec["name"]
     out_dir.mkdir(parents=True, exist_ok=True)

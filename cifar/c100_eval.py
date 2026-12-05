@@ -130,9 +130,14 @@ def eval_run(run, gamma, schedules):
         dest = run / "sched" / f"p{int(power)}_T{int(steps)}"
         dest.mkdir(parents=True, exist_ok=True)
         out = dest / "fid.json"
-        if out.is_file() and json.loads(out.read_text()).get("fid10000"):
-            print(f"skip {dest}", flush=True)
-            continue
+        if out.is_file():
+            prev = json.loads(out.read_text())
+            fid = prev.get("fid") if isinstance(prev.get("fid"), dict) else {}
+            pois = fid.get("poisson") if isinstance(fid, dict) else None
+            done = prev.get("fid10000") is not None or (isinstance(pois, dict) and pois.get("fid10000") is not None)
+            if done:
+                print(f"skip {dest}", flush=True)
+                continue
         scores = {}
         bright = {}
         for kernel in kernels_for(spec["heads"]):

@@ -52,8 +52,11 @@ def final_image(model, z, gamma, spec, gmin):
 
 @torch.no_grad()
 def generate(model, spec, n, kernel, steps, lbd, gmin, device, batch=8, power=2.0):
-    if int(spec["heads"]) == 1 and kernel != "poisson":
-        raise ValueError("m1-only samples with poisson")
+    heads = int(spec["heads"])
+    if heads < 2 and kernel != "poisson":
+        raise ValueError("a one-head model is sampled with poisson only")
+    if heads < 3 and kernel == "twopois":
+        raise ValueError("two-poisson needs a third head")
     kern = _kernels()
     gammas = kern.make_gammas("quad", int(steps), 0.0, float(lbd), device, power=float(power))
     hs = gammas[1:] - gammas[:-1]
