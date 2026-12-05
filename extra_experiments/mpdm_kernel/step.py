@@ -18,7 +18,6 @@ def _gamma_noise(shape, generator):
 
 
 def _poisson(rate, generator):
-    rate = rate.clamp_min(0)
     try:
         return torch.poisson(rate, generator=generator)
     except TypeError:
@@ -40,6 +39,8 @@ def parameters(kind, m1, m2, m3):
     finite_positive = torch.isfinite(mean) & (mean >= -1e-8)
     mean = torch.where(finite_positive, mean.clamp_min(0.0), torch.zeros_like(mean))
     out["mean"] = mean
+    scale = torch.maximum(mean.square(), torch.ones_like(mean))
+    tol = 256.0 * torch.finfo(torch.float64).eps * scale
     zero = finite_positive & (mean <= 1e-12)
     if kind == "poisson":
         out["rate"] = mean
@@ -48,11 +49,12 @@ def parameters(kind, m1, m2, m3):
         return out
     second = m2.to(dtype=torch.float64)
     variance = second - mean.square()
-    scale = torch.maximum(mean.square(), torch.ones_like(mean))
-    small = variance <= (LIMIT_VARIANCE * scale)
-    out["limit"] = zero | (finite_positive & small & torch.isfinite(second))
+    negative = variance < -tol
+    small = (~negative) & (variance <= (LIMIT_VARIANCE * scale))
+    zero_consistent = zero & torch.isfinite(second) & (second.abs() <= tol)
+    out["limit"] = zero_consistent | (finite_positive & small & torch.isfinite(second))
     if kind == "nb":
-        active = finite_positive & ~out["limit"] & torch.isfinite(second) & (variance > 0)
+        active = finite_positive & ~zero & ~negative & ~out["limit"] & torch.isfinite(second) & (variance > 0)
         shape = torch.ones_like(mean)
         rate = torch.ones_like(mean)
         shape = torch.where(active, mean.square() / variance.clamp_min(torch.finfo(torch.float64).tiny), shape)
@@ -64,7 +66,10 @@ def parameters(kind, m1, m2, m3):
         out["infeasible"] = ~(out["limit"] | active)
         return out
     third = m3.to(dtype=torch.float64)
-    active = finite_positive & ~out["limit"] & torch.isfinite(second) & torch.isfinite(third) & (variance > 0)
+    tol3 = 256.0 * torch.finfo(torch.float64).eps * torch.maximum(scale, third.abs())
+    third_matches_point = torch.isfinite(third) & ((third - mean.pow(3)).abs() <= tol3)
+    out["limit"] = out["limit"] & third_matches_point & torch.isfinite(third)
+    active = finite_positive & ~zero & ~negative & ~out["limit"] & torch.isfinite(second) & torch.isfinite(third) & (variance > 0)
     safe_variance = torch.where(active, variance, torch.ones_like(variance))
     slope = (third - mean * second) / safe_variance
     product = (mean * third - second.square()) / safe_variance
@@ -111,9 +116,11 @@ def increment(kind, m1, m2, m3, step, generator):
         atoms = prepared["atom"]
         chosen = torch.where(uniform >= prepared["weight"], atoms[..., 1], atoms[..., 0])
         rate = torch.where(active, chosen, rate)
-    rate = torch.where(prepared["infeasible"], torch.zeros_like(rate), rate)
-    draw = _poisson((float(step) * rate).to(dtype=torch.float32), generator)
-    draw = torch.where(prepared["infeasible"], torch.zeros_like(draw), draw)
+    rate64 = float(step) * rate
+    bad_rate = prepared["infeasible"] | ~torch.isfinite(rate64) | (rate64 < 0)
+    safe = torch.where(bad_rate, torch.zeros_like(rate64), rate64)
+    draw = _poisson(safe, generator)
+    draw = torch.where(bad_rate | ~torch.isfinite(draw) | (draw < 0), torch.full_like(draw, float("nan")), draw)
     error = (prepared["rate"] - mean).abs()
     feasible = ~prepared["infeasible"]
     prepared["max_abs_mean_error"] = float(error[feasible].max()) if bool(feasible.any()) else 0.0

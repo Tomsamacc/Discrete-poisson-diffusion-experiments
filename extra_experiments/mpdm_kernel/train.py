@@ -179,6 +179,9 @@ def _train_toy_stage(root, adapter, seed, order, scales, clock, device):
     done = directory / "completed.json"
     if done.is_file() and read_json(done).get("status") in {"completed", "early_stopped"}:
         return read_json(done)["status"]
+    torch.manual_seed(int(seed) + 1000 * int(order))
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(int(seed) + 1000 * int(order))
     generator = np.random.default_rng(int(seed) + 1000 * int(order))
     model = ToyMoments().to(device)
     parent = root / f"s{seed}" / f"checkpoint_m{order - 1}.pt" if order > 1 else None
@@ -219,6 +222,12 @@ def _train_toy_stage(root, adapter, seed, order, scales, clock, device):
             return "failed"
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
+        if any(
+            parameter.grad is not None and not bool(torch.isfinite(parameter.grad).all())
+            for parameter in model.parameters()
+        ):
+            write_json(directory / "failed.json", {"status": "failed", "reason": "nonfinite_grad", "step": step})
+            return "failed"
         optimizer.step()
         step += 1
         if step == TOY_PILOT_UPDATES and seed == 0:

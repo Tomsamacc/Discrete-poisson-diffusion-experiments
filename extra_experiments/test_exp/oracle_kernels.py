@@ -57,6 +57,29 @@ def gamma_posterior_moments(z, gamma, rate0=0.1, order=4):
     return out
 
 
+def kernel_residuals(m1, m2, m3, m4):
+    """NB residual of the third moment and Two-Poisson residual of the fourth."""
+    m1 = np.asarray(m1, dtype=np.float64)
+    m2 = np.asarray(m2, dtype=np.float64)
+    m3 = np.asarray(m3, dtype=np.float64)
+    m4 = np.asarray(m4, dtype=np.float64)
+    delta3 = np.array(m3, copy=True)
+    positive = m1 > 1e-12
+    delta3[positive] = (
+        m3[positive] + m1[positive] * m2[positive] - 2.0 * np.square(m2[positive]) / m1[positive]
+    )
+    variance = m2 - np.square(m1)
+    delta4 = np.zeros_like(m4)
+    active = variance > 1e-12
+    matched = (
+        np.square(m3[active])
+        - 2.0 * m1[active] * m2[active] * m3[active]
+        + np.power(m2[active], 3)
+    ) / variance[active]
+    delta4[active] = m4[active] - matched
+    return delta3, delta4
+
+
 def central_moments(m1, m2, m3, m4):
     v = m2 - m1 * m1
     c3 = m3 - 3.0 * m1 * m2 + 2.0 * m1 ** 3
@@ -579,11 +602,12 @@ def exact_marginal_bounds(atoms, weights, t_steps, gmax):
             pmf, _ = finite_endpoint_pmf(atoms, weights, gamma, cap)
         post = finite_posterior(ks, gamma, atoms, log_w)
         m1, m2, m3, m4 = raw_moments_from_posterior(post, atoms, order=4)
-        v, c3, c4 = central_moments(m1, m2, m3, m4)
+        v, _c3, _c4 = central_moments(m1, m2, m3, m4)
+        delta3, delta4 = kernel_residuals(m1, m2, m3, m4)
         ev += float(np.dot(pmf, v))
-        eabs3 += float(np.dot(pmf, np.abs(c3)))
-        ec4 += float(np.dot(pmf, c4))
-        eabs4 += float(np.dot(pmf, np.abs(c4)))
+        eabs3 += float(np.dot(pmf, np.abs(delta3)))
+        ec4 += float(np.dot(pmf, delta4))
+        eabs4 += float(np.dot(pmf, np.abs(delta4)))
     return {
         "h": h,
         "E_sum_v": ev,

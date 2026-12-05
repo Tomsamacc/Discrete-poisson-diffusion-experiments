@@ -1,5 +1,6 @@
 """Mean and higher-head training with resume, validation, and walltime stops."""
 
+import math
 import time
 from pathlib import Path
 
@@ -34,13 +35,12 @@ def fixed_mse(mean, target, log_c):
     return residual.square().mean()
 
 
-def mean_objective(model, mean, b, target):
+def mean_objective(model, mean, log_mean, target):
     if model.kind in ("softplus_fixed_mse", "log_decoded_fixed_mse"):
         return fixed_mse(mean, target, model.log_c1)
-    if b is None:
-        b = mean.double().clamp_min(1e-30).log() - model.log_c1.double()
+    prediction = log_mean.to(dtype=torch.float64) - model.log_c1.to(dtype=torch.float64)
     target_u = normalized_power(target, 1, model.log_c1)
-    return mean_bregman(b, target_u)
+    return mean_bregman(prediction, target_u)
 
 
 def make_batch(model, counts, scale, prior_y, device):
@@ -68,12 +68,11 @@ def higher_objective(model, z, t, y, order):
     with torch.no_grad():
         features = model.features(z, t)
         raw = model.head1(features)
-        mean, _ = model.decode_mean(raw)
-        log_mean = model.stable_log_mean(raw)
-        frozen_theta2 = model.head2(features)
+        mean, log_mean = model.decode_mean(raw)
+        frozen_theta2 = model.head2(features) if int(order) >= 2 else None
     theta2 = frozen_theta2 if order == 3 else model.head2(features)
-    theta3 = model.head3(features)
-    mapped = mapped_moments(model, mean, theta2, theta3, log_mean)
+    theta3 = model.head3(features) if int(order) >= 3 else None
+    mapped = mapped_moments(model, mean, theta2, theta3, log_mean, order=order)
     if order == 2:
         prediction = mapped["b2"]
         log_c = model.log_c2
@@ -95,12 +94,11 @@ def higher_mse(model, z, t, y, order):
     with torch.no_grad():
         features = model.features(z, t)
         raw = model.head1(features)
-        mean, _ = model.decode_mean(raw)
-        log_mean = model.stable_log_mean(raw)
-        frozen_theta2 = model.head2(features)
+        mean, log_mean = model.decode_mean(raw)
+        frozen_theta2 = model.head2(features) if int(order) >= 2 else None
     theta2 = frozen_theta2 if order == 3 else model.head2(features)
-    theta3 = model.head3(features).detach() if order == 2 else model.head3(features)
-    mapped = mapped_moments(model, mean, theta2, theta3, log_mean)
+    theta3 = model.head3(features) if int(order) >= 3 else None
+    mapped = mapped_moments(model, mean, theta2, theta3, log_mean, order=order)
     moment = mapped["m2"] if order == 2 else mapped["m3"]
     target = y.double().clamp_min(0).pow(int(order))
     log_c = model.log_c2 if order == 2 else model.log_c3
@@ -132,10 +130,10 @@ def corruption_report(model, data, device, eval_log_c1):
     log_c = torch.as_tensor(eval_log_c1, dtype=torch.float32, device=device)
     prior = torch.as_tensor(data.prior_y, dtype=torch.float32, device=device)
     with torch.no_grad():
-        mean, _ = model.predict(z, t)
+        mean, log_mean = model.predict(z, t)
         model_mse = fixed_mse(mean, y, log_c)
         prior_mse = fixed_mse(prior.expand_as(y), y, log_c)
-        b = mean.double().clamp_min(1e-30).log() - log_c.double()
+        b = log_mean.double() - log_c.double()
         model_bregman = mean_bregman(b, normalized_power(y, 1, log_c))
         prior_b = prior.double().clamp_min(1e-30).log() - log_c.double()
         prior_bregman = mean_bregman(prior_b.expand_as(b), normalized_power(y, 1, log_c))
@@ -169,7 +167,9 @@ def corruption_report(model, data, device, eval_log_c1):
 
 
 def _improved(score, best):
-    if best is None:
+    if score is None or not math.isfinite(float(score)):
+        return False
+    if best is None or not math.isfinite(float(best)):
         return True
     return (best - score) / max(abs(best), 1e-12) > EARLY_RELATIVE
 
@@ -229,6 +229,14 @@ def train_stage(directory, model, optimizer, data, generator, device, clock, upd
             report = {"higher_bank_bregman": score, "moment": note, "fixed_scale_mse": score}
         nval += 1
         validated_at = step
+        if not math.isfinite(float(score)):
+            write_json(directory / "numerical_event.json", {
+                "status": "failed_validation",
+                "implementation_id": "audit_fix_v1",
+                "update": step,
+                "qualifies_for_main_result": False,
+            })
+            raise FloatingPointError("Nonfinite validation score")
         improved = score is not None and _improved(score, best)
         if improved:
             best = score
@@ -271,8 +279,8 @@ def train_stage(directory, model, optimizer, data, generator, device, clock, upd
         counts = data.train_batch(choice)
         z, t, target, _zero_rows = make_batch(model, counts, data.scale, data.prior_y, device)
         if order is None:
-            mean, b = model.predict(z, t)
-            loss = mean_objective(model, mean, b, target)
+            mean, log_mean = model.predict(z, t)
+            loss = mean_objective(model, mean, log_mean, target)
             moment_note = None
         else:
             y = torch.as_tensor(counts, dtype=torch.float32, device=device)

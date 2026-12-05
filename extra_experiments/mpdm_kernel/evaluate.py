@@ -111,5 +111,11 @@ def evaluate_image(adapter, seed, device, clock, steps=(128,)):
                     metrics["failure_count"] = failed_count
                     metrics["rollout"] = _summary_numbers(summary)
                     write_json(root / "eval" / f"a{int(exposure)}" / f"N{number}" / kind / f"{name}.json", metrics)
-                write_json(destination_marker, {"status": "completed", "n": int(observed.shape[0] * observed.shape[1])})
+                write_json(destination_marker, {
+                    "status": "completed" if failed_count == 0 else "failed_sampling",
+                    "qualifies_for_main_result": failed_count == 0,
+                    "failure_count": int(failed_count),
+                    "n": int(observed.shape[0] * observed.shape[1]),
+                    "implementation_id": "audit_fix_v1",
+                })
                 print({"eval_image": adapter, "seed": seed, "a": exposure, "N": number, "kernel": kind}, flush=True)

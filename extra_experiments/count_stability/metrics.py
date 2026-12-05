@@ -41,7 +41,7 @@ def _mmd_from_kernels(kxx, kyy, kxy):
     return float(kxx_off + kyy_off - 2.0 * kxy.mean())
 
 
-def evaluate_counts(generated, reference, subset=512, gamma_standardized=None, gamma_raw=None):
+def evaluate_counts(generated, reference, subset=512, gamma_standardized=None, gamma_raw=None, freeze_reference=False):
     """Raw-count summaries plus an RBF MMD whose status is explicit.
 
     Bandwidth is fit on the standardized reference, which is the matrix that
@@ -50,7 +50,7 @@ def evaluate_counts(generated, reference, subset=512, gamma_standardized=None, g
     """
     gen = np.asarray(generated, dtype=np.float64)
     ref = np.asarray(reference, dtype=np.float64)
-    if ref.shape[0] > gen.shape[0]:
+    if not freeze_reference and ref.shape[0] > gen.shape[0]:
         ref = ref[: gen.shape[0]]
     finite = np.isfinite(gen)
     out = {

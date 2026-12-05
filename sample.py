@@ -308,9 +308,9 @@ def nb_gap(m, v, h):
     m_safe = m.clamp_min(1e-8)
     v_safe = v.clamp_min(0.0)
     thin = (m <= 0) | (v_safe <= 1e-8 * m_safe)
-    r = (m_safe * m_safe / v_safe.clamp_min(1e-12)).clamp(1e-4, 1e6)
-    scale = (v_safe / m_safe).clamp(1e-6, 1e3)
-    rate = (1.0 / scale).clamp(1e-6, 1e6)
+    requested = m_safe * m_safe / v_safe.clamp_min(1e-12)
+    r = requested.clamp(1e-4, 1e6)
+    rate = r / m_safe
     ok = (~thin) & torch.isfinite(r) & torch.isfinite(rate) & torch.isfinite(m) & torch.isfinite(v)
     r = torch.where(ok, r, torch.ones_like(r))
     rate = torch.where(ok, rate, torch.ones_like(rate))

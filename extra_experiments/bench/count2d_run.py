@@ -32,8 +32,13 @@ def w2_empirical(x, y):
         import ot
 
         return float(np.sqrt(max(ot.emd2(a, b, d2), 0.0)))
-    except Exception:
-        return float(np.sqrt(max(d2.mean(), 0.0)))
+    except ImportError:
+        if n != m:
+            raise RuntimeError("w2 unavailable: POT is not installed and the two samples have different sizes")
+        from scipy.optimize import linear_sum_assignment
+
+        row, column = linear_sum_assignment(d2)
+        return float(np.sqrt(max(d2[row, column].mean(), 0.0)))
 
 
 def mmd2_rbf(x, y, gamma):

@@ -42,13 +42,14 @@ def inv_softplus(value):
 
 
 def unbounded_moments(head1, head2, head3, floor=1e-8):
-    """Positive Gamma moments. m1 floor is reported; it is not a silent optimum."""
+    """Positive Gamma moments. A vanished mean is reported, not replaced in one denominator."""
+    del floor
     first = torch.nn.functional.softplus(head1.double())
-    tiny = first < float(floor)
-    safe = torch.where(tiny, torch.full_like(first, float(floor)), first)
     second = first.square() + torch.nn.functional.softplus(head2.double())
-    third = second.square() / safe + torch.nn.functional.softplus(head3.double())
-    return {"m1": first, "m2": second, "m3": third, "floor_hit": tiny}
+    positive = first > 0
+    third = torch.full_like(first, float("inf"))
+    third = torch.where(positive, second.square() / first + torch.nn.functional.softplus(head3.double()), third)
+    return {"m1": first, "m2": second, "m3": third, "floor_hit": ~positive}
 
 
 def bounded_moments(head1, head2, head3, edge=1e-6):

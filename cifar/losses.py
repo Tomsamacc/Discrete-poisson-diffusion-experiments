@@ -69,10 +69,16 @@ def cifar_maps(pred, z, gamma, param, link, gmin, prior=None):
                 mk = base.square() + span * q
                 m2_out = mk
             else:
-                tiny_m = base < 1e-4
-                lower = m2_out.square() / base.clamp_min(1e-4)
-                lower = torch.where(tiny_m, torch.zeros_like(m2_out), torch.minimum(lower, m2_out))
-                mk = lower + (m2_out - lower).clamp_min(0) * q
+                edge = 1e-6
+                safe = base.clamp(edge, 1.0 - edge)
+                hankel = m2_out.square() / safe
+                width = (1.0 - safe).clamp_min(edge)
+                upper = m2_out - (safe - m2_out).square() / width
+                upper = torch.maximum(upper, hankel)
+                lower = hankel
+                mk = lower + (upper - lower).clamp_min(0) * q
+                mk = torch.where(base <= edge, torch.zeros_like(mk), mk)
+                mk = torch.where(base >= 1.0 - edge, torch.ones_like(mk), mk)
             sk = (mk.clamp_min(1e-12).log() - log_c).exp()
         else:
             raise ValueError(param)

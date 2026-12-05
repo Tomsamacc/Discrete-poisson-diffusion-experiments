@@ -36,8 +36,10 @@ def rollout(model, kind, gamma_grid, number, shape, adapter, generator, y=None, 
         bad = prepared["infeasible"]
         if bad.ndim > 1:
             bad = bad.flatten(1).any(dim=1)
-        failed = failed | bad
-        state = state + draw
+        failed = failed | bad | (~torch.isfinite(draw).flatten(1).any(dim=1) if draw.ndim > 1 else ~torch.isfinite(draw))
+        previous = state
+        state = previous + torch.nan_to_num(draw, nan=0.0, posinf=0.0, neginf=0.0)
+        state = torch.where(failed.view(-1, *([1] * (state.ndim - 1))), previous, state)
         summary["limit"] += int(prepared["limit"].sum())
         summary["float_fix"] += int(prepared["float_fix"].sum())
         summary["infeasible"] += int(prepared["infeasible"].sum())

@@ -110,10 +110,12 @@ def prepare(kind, m1, m2=None, m3=None, policy="strict", max_shape=None):
             raise ValueError("nb requires m2")
         variance = second - mean.square()
         tol2 = _tol(second, mean.square())
-        invalid = invalid | ~torch.isfinite(second) | (variance < -tol2)
-        zero = (safe_mean <= tol1) & (second.abs() <= tol2)
-        point = (~invalid) & ((variance <= tol2) | zero)
-        active = (~invalid) & (~point) & (safe_mean > tol1)
+        negative = variance < -tol2
+        zero_mean = safe_mean <= tol1
+        zero_consistent = zero_mean & (second.abs() <= tol2)
+        invalid = invalid | ~torch.isfinite(second) | negative | (zero_mean & ~zero_consistent)
+        point = (~invalid) & (variance <= tol2) & (variance >= -tol2)
+        active = (~invalid) & (~point) & (safe_mean > tol1) & (variance > tol2)
         degenerate = point
         _set_nb(params, mode, active, safe_mean, variance.clamp_min(0.0), max_shape, shape_cap)
         fallback = invalid.clone()
@@ -124,9 +126,12 @@ def prepare(kind, m1, m2=None, m3=None, policy="strict", max_shape=None):
         tol2 = _tol(second, mean.square())
         tol3 = _tol(third, mean.pow(3), mean * second)
         finite = torch.isfinite(second) & torch.isfinite(third)
-        zero = (safe_mean <= tol1) & (second.abs() <= tol2) & (third.abs() <= tol3)
+        negative = variance < -tol2
+        zero_mean = safe_mean <= tol1
+        zero = zero_mean & (second.abs() <= tol2) & (third.abs() <= tol3)
+        invalid = invalid | ~finite | negative | (zero_mean & ~zero)
         point_consistent = (third - safe_mean.pow(3)).abs() <= tol3
-        point = (~invalid) & finite & (variance <= tol2) & point_consistent
+        point = (~invalid) & finite & (variance <= tol2) & (variance >= -tol2) & point_consistent
         candidate = (~invalid) & finite & (variance > tol2) & (safe_mean > tol1)
         lower = second.square() / safe_mean.clamp_min(torch.finfo(torch.float64).tiny)
         candidate = candidate & (third >= lower - tol3)
@@ -184,7 +189,7 @@ def prepare(kind, m1, m2=None, m3=None, policy="strict", max_shape=None):
         extreme_weight[two_mask] = (w.min(1).values < 1e-6) | (w.max(1).values > 1.0 - 1e-6)
     return {
         "kind": kind,
-        "implementation_id": "audited_v1",
+        "implementation_id": "audit_fix_v1",
         "policy": policy,
         "shape": list(torch.as_tensor(m1).shape),
         "mode": mode,
@@ -232,11 +237,15 @@ def sample(prepared, h, generator=None):
         rate = intensity * hh
     else:
         rate = intensity * hh.reshape(-1)
-    rate = rate.clamp_min(0.0)
+    bad = ~torch.isfinite(rate) | (rate < 0)
+    safe = torch.where(bad, torch.zeros_like(rate), rate)
     if generator is None:
-        out = torch.poisson(rate)
+        out = torch.poisson(safe)
     else:
-        out = torch.poisson(rate, generator=generator)
+        out = torch.poisson(safe, generator=generator)
+    bad = bad | ~torch.isfinite(out) | (out < 0)
+    out = torch.where(bad, torch.full_like(out, float("nan")), out)
+    prepared["sample_failed"] = bad
     return out.reshape(prepared["shape"])
 
 
@@ -265,22 +274,15 @@ def log_prob(prepared, increment, h):
         shape = params["shape"][nb_mask]
         rate = params["rate"][nb_mask]
         huse = hh[nb_mask]
-        mean = params["mean"][nb_mask]
-        stable = shape < 1.0e4
-        if bool(stable.any()):
-            den = rate[stable] + huse[stable]
-            got = (
-                torch.lgamma(kk[stable] + shape[stable])
-                - torch.lgamma(shape[stable])
-                - torch.lgamma(kk[stable] + 1.0)
-                + shape[stable] * (rate[stable].log() - den.log())
-                + torch.xlogy(kk[stable], huse[stable] / den)
-            )
-            idx = torch.nonzero(nb_mask, as_tuple=False).reshape(-1)[stable]
-            lp[idx] = got
-        if bool((~stable).any()):
-            idx = torch.nonzero(nb_mask, as_tuple=False).reshape(-1)[~stable]
-            lp[idx] = _poisson_log_prob(kk[~stable], huse[~stable] * mean[~stable])
+        den = rate + huse
+        got = (
+            torch.lgamma(kk + shape)
+            - torch.lgamma(shape)
+            - torch.lgamma(kk + 1.0)
+            + shape * (rate.log() - den.log())
+            + torch.xlogy(kk, huse / den)
+        )
+        lp[nb_mask] = got
     two_mask = mode == MODE_TWOPOIS
     if bool(two_mask.any()):
         kk = k[two_mask].reshape(-1, 1)

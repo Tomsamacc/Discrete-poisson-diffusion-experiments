@@ -130,7 +130,13 @@ def _gate(model, data, device, seed, directory):
         and numeric["100"]["validity_failure_fraction"] == 0.0
         and PRIOR_RATIO[0] <= heldout["prior_total_ratio"] <= PRIOR_RATIO[1]
     )
-    payload = {"passed": passed, "heldout": heldout, "rollout": numeric, "paths": ROLLOUT_PATHS}
+    payload = {
+        "passed": passed,
+        "heldout": heldout,
+        "rollout": numeric,
+        "paths": ROLLOUT_PATHS,
+        "implementation_id": "audit_fix_v1",
+    }
     write_json(directory / "gate.json", payload)
     return passed
 
@@ -230,8 +236,10 @@ def run_ours(task, kind, device, reserve=True, higher=True):
     task_dir = RUN / task
     task_dir.mkdir(parents=True, exist_ok=True)
     chosen = _screen(task_dir, data, kind, device)
+    failed = False
     if chosen is None:
-        return
+        _fail(task_dir, "screen_failed", "learning-rate screen did not produce a finite winner")
+        return "failed"
     lr = float(chosen["lr"])
     formal = updates_for(data.name, BATCH)
     for seed in MAIN_SEEDS:
@@ -243,18 +251,21 @@ def run_ours(task, kind, device, reserve=True, higher=True):
             model, optimizer = new_mean_model(data, kind, device, seed, lr)
             status = train_stage(directory, model, optimizer, data, _generator(seed), device, CLOCK, formal, "mean")
             if status not in DONE:
+                failed = status in {"failed", "failed_numerical"} or failed
                 continue
         best = directory / "checkpoint_best.pt"
         if not higher:
             continue
         model = _load_mean(data, kind, seed, lr, best, device)
-        if not (directory / "gate.json").is_file():
+        gate_path = directory / "gate.json"
+        gate_record = json.loads(gate_path.read_text()) if gate_path.is_file() else {}
+        if gate_record.get("implementation_id") != "audit_fix_v1":
             if CLOCK.stop_now():
                 _defer(directory / "gate", "gate_not_run")
                 continue
             passed = _gate(model, data, device, seed, directory)
         else:
-            passed = bool(json.loads((directory / "gate.json").read_text())["passed"])
+            passed = bool(gate_record["passed"])
         if not passed:
             continue
         parent = best
@@ -262,6 +273,7 @@ def run_ours(task, kind, device, reserve=True, higher=True):
             status = _higher(task_dir, data, kind, seed, lr, device, order, parent, "bregman")
             parent = task_dir / f"s{seed}" / f"m{order}" / "bregman" / "checkpoint_best.pt"
             if status not in DONE:
+                failed = status in {"failed", "failed_numerical"} or failed
                 parent = None
                 break
         if parent is not None and parent.is_file():
@@ -288,6 +300,7 @@ def run_ours(task, kind, device, reserve=True, higher=True):
                 _higher(task_dir, data, kind, seed, lr, device, 3, third_parent, "mse")
     if higher:
         _extended_m3(task_dir, data, kind, lr, device)
+    return "failed" if failed else "completed"
 
 
 def _save_count_samples(directory, samples, source, reference, reference_ids, bandwidth, trace, nfe):
@@ -402,12 +415,14 @@ def run_countfm(task, dataset, mode, log_cap, legacy, device):
                 _save_count_samples(dest, samples.numpy(), source.cpu().numpy(), data.reference_counts(), data.reference_ids, data.meta["bandwidth"], trace, nfe)
     if dataset != "20newsgroups":
         check_path = task_dir / "cap50_check" / "cap_check.json"
-        if not check_path.is_file():
+        if check_path.is_file():
+            report = json.loads(check_path.read_text())
+        else:
             report = numeric_cap_check(data, device)
             write_json(check_path, report)
-            if not report["finite"]:
-                write_json(task_dir / "blocked.json", {"status": "blocked", "reason": "cap50_numeric_check_failed"})
-                return
+        if not report.get("finite", False):
+            write_json(task_dir / "blocked.json", {"status": "blocked", "reason": "cap50_numeric_check_failed"})
+            return "blocked"
     batch = countfm_batch(dataset)
     formal_updates = updates_for(dataset, batch)
     cap = 12.0 if dataset == "20newsgroups" else float(log_cap)
@@ -445,6 +460,7 @@ def run_countfm(task, dataset, mode, log_cap, legacy, device):
             net.load_state_dict(blob["state_dict"])
             _countfm_eval(net, data, mode, directory / "eval", seed, PRIMARY_NFE, device, 8 if dataset != "20newsgroups" else 32)
     extended_countfm(task, dataset, mode, cap, device)
+    return "completed"
 
 
 def _extended_m3(task_dir, data, kind, lr, device):
@@ -553,7 +569,9 @@ def run_g10(device):
         })
     write_json(task_dir / "pilot_transfer.json", {"comparisons": transfer})
     for kind in G10_KINDS:
-        run_ours(f"G10/{kind}", kind, device, reserve=False, higher=False)
+        status = run_ours(f"G10/{kind}", kind, device, reserve=False, higher=False)
+        if status in {"failed", "failed_numerical", "blocked"}:
+            return status
         parent = RUN / "G10" / kind
         for seed in MAIN_SEEDS:
             best = parent / f"s{seed}" / "mean" / "checkpoint_best.pt"
@@ -571,6 +589,7 @@ def run_g10(device):
             lr = float(json.loads(chosen.read_text())["lr"]) if chosen.is_file() else 1e-4
             model = _load_mean(data, kind, seed, lr, best, device)
             _eval_ours(model, data, parent / f"s{seed}" / "decoder_extended", seed, EXTENDED_NFE, device, kernels=("poisson",))
+    return "completed"
 
 
 def _identity(task):
@@ -610,17 +629,18 @@ def main():
     torch.cuda.reset_peak_memory_stats()
     _identity(task)
     print({"task": task, "device": torch.cuda.get_device_name(0)}, flush=True)
+    outcome = "completed"
     try:
         if task in OURS:
-            run_ours(task, OURS[task][1], device, reserve=True)
+            outcome = run_ours(task, OURS[task][1], device, reserve=True)
         elif task == "G07":
-            run_countfm(task, "20newsgroups", "poisson_train_word_mean", 12.0, False, device)
+            outcome = run_countfm(task, "20newsgroups", "poisson_train_word_mean", 12.0, False, device)
         elif task == "G08":
-            run_countfm(task, "dentate_gyrus", "poisson_1", 50.0, True, device)
+            outcome = run_countfm(task, "dentate_gyrus", "poisson_1", 50.0, True, device)
         elif task == "G09":
-            run_countfm(task, "onek1k", "poisson_1", 50.0, True, device)
+            outcome = run_countfm(task, "onek1k", "poisson_1", 50.0, True, device)
         elif task == "G10":
-            run_g10(device)
+            outcome = run_g10(device)
         else:
             raise KeyError(task)
     except Exception:
@@ -628,6 +648,8 @@ def main():
         raise
     finally:
         _summary(task)
+    if outcome in {"failed", "failed_numerical", "blocked"}:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

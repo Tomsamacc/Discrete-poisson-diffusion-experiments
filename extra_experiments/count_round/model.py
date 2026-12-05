@@ -2,8 +2,6 @@
 
 import numpy as np
 import torch
-import torch.nn.functional as F
-
 from count_stability.moment_maps import feasible_log_moment_map
 
 
@@ -46,20 +44,18 @@ class ProductionMoments(torch.nn.Module):
             t = t.reshape(-1, 1)
         return self.trunk(torch.cat([z, t.to(dtype=z.dtype)], dim=1))
 
-    def decode_mean(self, raw):
-        if self.output_form == "softplus":
-            return F.softplus(raw), None
-        if self.output_form == "log":
-            return torch.exp(self.log_c1) * torch.exp(raw), raw
-        raise ValueError(self.output_form)
-
-    def mean_from_features(self, features):
-        return self.decode_mean(self.head1(features))
-
     def stable_log_mean(self, raw):
         from reliability_v1.numerics import log_mean_from_raw
 
         return log_mean_from_raw(raw, self.output_form, self.log_c1)
+
+    def decode_mean(self, raw):
+        """Physical mean is exp(authoritative log mean). Overflow stays nonfinite."""
+        log_mean = self.stable_log_mean(raw)
+        return torch.exp(log_mean), log_mean
+
+    def mean_from_features(self, features):
+        return self.decode_mean(self.head1(features))
 
     def predict(self, z, t):
         return self.mean_from_features(self.features(z, t))
@@ -120,12 +116,13 @@ def _scale_flat(log_c, reference):
     return scale.view(*view).expand_as(reference).reshape(-1)
 
 
-def mapped_moments(model, mean, theta2, theta3, log_mean=None):
-    """Feasible Y moments from a finite log-mean. Float underflow is not a structural zero."""
+def mapped_moments(model, mean, theta2, theta3, log_mean=None, order=3):
+    """Feasible Y moments up to ``order``. A lower-order call does not read higher heads."""
+    order = int(order)
     shape = mean.shape
     mean_flat = mean.reshape(-1)
-    theta2_flat = theta2.reshape(-1)
-    theta3_flat = theta3.reshape(-1)
+    theta2_flat = None if theta2 is None else theta2.reshape(-1)
+    theta3_flat = None if theta3 is None else theta3.reshape(-1)
     if log_mean is None:
         log_flat = torch.full(mean_flat.shape, float("-inf"), dtype=torch.float64, device=mean.device)
         keep = torch.isfinite(mean_flat) & (mean_flat > 0)
@@ -134,24 +131,30 @@ def mapped_moments(model, mean, theta2, theta3, log_mean=None):
             log_flat[keep] = mean_flat[keep].double().log()
     else:
         log_flat = log_mean.reshape(-1).to(dtype=torch.float64)
-    usable = torch.isfinite(log_flat) & torch.isfinite(theta2_flat) & torch.isfinite(theta3_flat)
+    usable = torch.isfinite(log_flat)
+    if order >= 2:
+        usable = usable & torch.isfinite(theta2_flat)
+    if order >= 3:
+        usable = usable & torch.isfinite(theta3_flat)
     result_m2 = torch.zeros_like(mean_flat, dtype=torch.float64)
     result_m3 = torch.zeros_like(mean_flat, dtype=torch.float64)
     b2 = torch.full_like(mean_flat, float("-inf"), dtype=torch.float64)
     b3 = torch.full_like(mean_flat, float("-inf"), dtype=torch.float64)
     positive = usable
-    if bool(usable.any()):
+    if order >= 2 and bool(usable.any()):
+        theta3_use = theta3_flat if order >= 3 else torch.zeros_like(theta2_flat)
         mapped = feasible_log_moment_map(
             log_flat[usable],
             theta2_flat[usable].double(),
-            theta3_flat[usable].double(),
+            theta3_use[usable].double(),
             _scale_flat(model.log_c2, mean)[usable],
             _scale_flat(model.log_c3, mean)[usable],
         )
         result_m2[usable] = torch.exp(mapped["log_m2"])
-        result_m3[usable] = torch.exp(mapped["log_m3"])
         b2[usable] = mapped["b2"]
-        b3[usable] = mapped["b3"]
+        if order >= 3:
+            result_m3[usable] = torch.exp(mapped["log_m3"])
+            b3[usable] = mapped["b3"]
     return {
         "m1": mean,
         "m2": result_m2.reshape(shape),

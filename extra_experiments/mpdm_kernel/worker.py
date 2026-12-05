@@ -48,6 +48,8 @@ def main():
             from mpdm_kernel.train import train_toy
 
             status = train_toy(args.adapter, clock, device)
+            if status not in {"completed", "early_stopped"}:
+                raise SystemExit(f"required_stage_failed:{status}")
             evaluate_toy(args.adapter, device, clock)
             print({"toy": args.adapter, "status": status}, flush=True)
             return
@@ -65,9 +67,13 @@ def main():
             raise SystemExit("BrainWeb manifest is missing")
         if args.job == "image":
             status = train_image(args.adapter, int(args.seed), clock, device, DATA)
+            if status not in {"completed", "early_stopped"}:
+                raise SystemExit(f"required_stage_failed:{status}")
             evaluate_image(args.adapter, int(args.seed), device, clock, steps=(128,))
         else:
             status = train_mean_only(clock, device, DATA)
+            if status not in {"completed", "early_stopped"}:
+                raise SystemExit(f"required_stage_failed:{status}")
         print({"job": args.job, "adapter": args.adapter, "seed": args.seed, "status": status}, flush=True)
     except Exception:
         failed = RUN / "failures" / f"{args.job}_{args.adapter}_{args.seed}.json"

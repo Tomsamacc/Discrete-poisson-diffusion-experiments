@@ -17,15 +17,25 @@ def apply_increment(z, increment):
     return updated, bad
 
 
-def _moments(model, z, t):
+def kernel_order(kernel):
+    if kernel == "poisson":
+        return 1
+    if kernel == "nb":
+        return 2
+    if kernel == "twopois":
+        return 3
+    raise ValueError(kernel)
+
+
+def _moments(model, z, t, order):
     features = model.features(z, t)
     raw = model.head1(features)
-    mean, _ = model.decode_mean(raw)
-    log_mean = model.stable_log_mean(raw)
-    theta2 = model.head2(features)
-    theta3 = model.head3(features)
-    mapped = mapped_moments(model, mean, theta2, theta3, log_mean)
+    mean, log_mean = model.decode_mean(raw)
+    theta2 = model.head2(features) if int(order) >= 2 else None
+    theta3 = model.head3(features) if int(order) >= 3 else None
+    mapped = mapped_moments(model, mean, theta2, theta3, log_mean, order=order)
     mapped["log_m1"] = log_mean
+    mapped["raw"] = raw
     return mapped
 
 
@@ -43,28 +53,21 @@ def rollout(model, scale, steps, n_paths, seed, device):
     forwards = 0
     with torch.no_grad():
         for index in range(int(steps)):
-            mapped = _moments(model, z, (gammas[index].expand(int(n_paths)) / 100.0).clamp(0.0, 1.0))
+            mapped = _moments(model, z, (gammas[index].expand(int(n_paths)) / 100.0).clamp(0.0, 1.0), 1)
             forwards += 1
             mean = mapped["m1"]
-            finite = torch.isfinite(mean).all(dim=1)
-            failed |= ~finite
             negative_mean += int((mean < 0).sum())
-            prepared = prepare(
-                "poisson",
-                torch.nan_to_num(mean, nan=0.0, posinf=0.0, neginf=0.0),
-                policy="fallback",
-                max_shape=1e8,
-            )
-            fallback += int(prepared["flags"]["fallback"].sum())
-            increment = sample(prepared, float(gammas[index + 1] - gammas[index]), generator=generator)
-            increment = increment.reshape_as(z)
-            increment[~finite] = 0
-            z, bad = apply_increment(z, increment)
-            failed |= bad
+            kept, row_bad, fallback_n = _increment(model, z, mean, mapped, "poisson", float(gammas[index + 1] - gammas[index]), generator)
+            fallback += fallback_n
+            previous = z
+            z, bad = apply_increment(previous, kept)
+            z = torch.where((failed | row_bad | bad).unsqueeze(1), previous, z)
+            failed |= row_bad | bad
         terminal, _ = model.predict(z, torch.ones(int(n_paths), device=device))
         forwards += 1
     continuous = terminal * scale_t
-    rounded = torch.round(continuous).clamp_min(0)
+    rounded, terminal_bad = physical_counts(continuous)
+    failed |= terminal_bad
     return {
         "forwards_per_path": int(steps) + 1,
         "batched_forward_calls": int(forwards),
@@ -80,6 +83,34 @@ def rollout(model, scale, steps, n_paths, seed, device):
         "terminal_decoder": True,
         "failed": failed.detach().cpu().numpy(),
     }
+
+
+def _increment(model, z, mean, mapped, kernel, step, generator):
+    bad_coord = ~torch.isfinite(mean) | (mean < 0)
+    safe = torch.where(bad_coord, torch.zeros_like(mean), mean)
+    second = None if kernel == "poisson" else mapped["m2"]
+    third = None if kernel != "twopois" else mapped["m3"]
+    prepared = prepare(kernel, safe, second, third, policy="fallback", max_shape=1e8)
+    invalid = prepared["flags"]["invalid"].reshape_as(mean)
+    increment = sample(prepared, step, generator=generator).reshape_as(z)
+    row_bad = bad_coord.any(dim=1) | invalid.any(dim=1) | ~torch.isfinite(increment).all(dim=1) | (increment < 0).any(dim=1)
+    kept = torch.zeros_like(z)
+    alive = ~row_bad
+    if bool(alive.any()):
+        kept[alive] = increment[alive]
+    return kept, row_bad, int(prepared["flags"]["fallback"].sum())
+
+
+def physical_counts(continuous):
+    """Validate before any integer cast. Oversized finite values stay failures."""
+    values = continuous.detach()
+    finite = torch.isfinite(values).all(dim=1) & (values >= 0).all(dim=1)
+    limit = torch.iinfo(torch.int64).max
+    in_range = finite & (values <= limit).all(dim=1)
+    rounded = torch.full(values.shape, -1, dtype=torch.int64, device="cpu")
+    if bool(in_range.any()):
+        rounded[in_range.detach().cpu()] = torch.round(values[in_range]).to(dtype=torch.int64).detach().cpu()
+    return rounded, ~in_range
 
 
 def generate(model, scale, n, nfe, kernel, seed, device, batch=32):
@@ -102,39 +133,33 @@ def generate(model, scale, n, nfe, kernel, seed, device, batch=32):
             width = min(int(batch), left)
             z = torch.zeros(width, int(scale.shape[0]), device=device)
             bad = torch.zeros(width, dtype=torch.bool, device=device)
+            order = kernel_order(kernel)
             for index in range(steps):
-                mapped = _moments(model, z, (gammas[index].expand(width) / 100.0).clamp(0.0, 1.0))
+                mapped = _moments(model, z, (gammas[index].expand(width) / 100.0).clamp(0.0, 1.0), order)
                 forwards += width
                 mean = mapped["m1"]
-                bad |= ~torch.isfinite(mean).all(dim=1)
-                second = None if kernel == "poisson" else mapped["m2"]
-                third = None if kernel != "twopois" else mapped["m3"]
-                prepared = prepare(
-                    kernel,
-                    torch.nan_to_num(mean, nan=0.0, posinf=0.0, neginf=0.0),
-                    None if second is None else second,
-                    None if third is None else third,
-                    policy="fallback",
-                    max_shape=1e8,
+                kept, row_bad, _fallback_n = _increment(
+                    model, z, mean, mapped, kernel, float(gammas[index + 1] - gammas[index]), generator
                 )
                 if index in (0, steps - 1):
                     moment_notes.append({
                         "step": index + 1,
                         "kernel": kernel,
-                        "mean_m1": float(mean.mean()),
-                        "fraction_m2_below_mean_square": float((mapped["m2"] + 1e-8 < mean.double().square()).float().mean()),
-                        "fallback_fraction": float(prepared["flags"]["fallback"].float().mean()),
+                        "mean_m1": float(torch.where(torch.isfinite(mean), mean, torch.zeros_like(mean)).mean()),
+                        "failed_rows": int(row_bad.sum()),
                     })
-                increment = sample(prepared, float(gammas[index + 1] - gammas[index]), generator=generator)
-                increment = increment.reshape_as(z)
-                increment[~torch.isfinite(mean).all(dim=1)] = 0
-                z, step_bad = apply_increment(z, increment)
-                bad |= step_bad
+                previous = z
+                z, step_bad = apply_increment(previous, kept)
+                row_bad = row_bad | step_bad
+                z = torch.where((bad | row_bad).unsqueeze(1), previous, z)
+                bad |= row_bad
             terminal, _ = model.predict(z, torch.ones(width, device=device))
             forwards += width
             decoded = terminal * scale_t
+            counts, terminal_bad = physical_counts(decoded)
+            bad = bad | terminal_bad.to(device=bad.device)
             continuous.append(decoded.detach().cpu())
-            rounded.append(torch.round(decoded).clamp_min(0).detach().cpu())
+            rounded.append(counts)
             failed.append(bad.detach().cpu())
             left -= width
     return {

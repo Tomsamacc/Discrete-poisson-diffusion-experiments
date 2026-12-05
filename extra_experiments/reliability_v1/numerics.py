@@ -39,7 +39,9 @@ def log_mean_from_raw(raw, output_form, log_c1=None):
 def poisson_bregman(log_prediction, target):
     """Full Bregman. Finite b is required. A true -inf prediction is not rewritten to 0.
 
-    u=0 uses exp(b). u>0 uses u*(expm1(d)-d), d=b-log(u). 0*log(0) is not evaluated.
+    u=0 uses exp(b). Positive labels use a gap branch: a short series near 0,
+    exp(b)-u-u*gap for a large positive gap, and u*(expm1(gap)-gap) for a
+    negative gap. 0*log(0) is not evaluated.
     """
     log_prediction = log_prediction.to(dtype=torch.float64)
     target = target.to(dtype=torch.float64)
@@ -49,15 +51,34 @@ def poisson_bregman(log_prediction, target):
         raise FloatingPointError("Invalid Bregman target")
     if not bool(torch.isfinite(log_prediction).all()):
         raise FloatingPointError("Nonfinite log prediction")
-    zero = target == 0
     loss = torch.exp(log_prediction)
-    positive = ~zero
+    positive = target > 0
     if bool(positive.any()):
-        safe_target = torch.where(positive, target, torch.ones_like(target))
-        gap = log_prediction - safe_target.log()
-        series = gap.square() / 2 + gap.pow(3) / 6 + gap.pow(4) / 24 + gap.pow(5) / 120 + gap.pow(6) / 720
-        stable = torch.where(gap.abs() < 1e-3, series, torch.expm1(gap) - gap)
-        loss = torch.where(zero, loss, safe_target * stable)
+        observed = target[positive]
+        predicted = log_prediction[positive]
+        gap = predicted - observed.log()
+        value = torch.empty_like(gap)
+        near = gap.abs() < 1e-3
+        if bool(near.any()):
+            small = gap[near]
+            value[near] = observed[near] * (
+                small.square() / 2
+                + small.pow(3) / 6
+                + small.pow(4) / 24
+                + small.pow(5) / 120
+                + small.pow(6) / 720
+            )
+        wide_positive = ~near & (gap > 0)
+        if bool(wide_positive.any()):
+            value[wide_positive] = torch.exp(predicted[wide_positive]) - observed[wide_positive] * (
+                1.0 + gap[wide_positive]
+            )
+        wide_negative = ~near & (gap < 0)
+        if bool(wide_negative.any()):
+            signed = gap[wide_negative]
+            value[wide_negative] = observed[wide_negative] * (torch.expm1(signed) - signed)
+        loss = loss.clone()
+        loss[positive] = value
     if not bool(torch.isfinite(loss).all()):
         raise FloatingPointError("Nonfinite Bregman value")
     return loss

@@ -69,7 +69,7 @@ def main():
         raise SystemExit(f"checkpoint has {heads} heads and no usable kernel")
     config = {
         "schema_version": 1,
-        "implementation_id": "audited_v1_reference_eigh",
+        "implementation_id": "audit_fix_v1",
         "dataset_protocol": "legacy_cifar60k_80_20",
         "checkpoint": str(ckpt),
         "checkpoint_sha256": checkpoint_sha,
