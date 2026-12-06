@@ -135,7 +135,7 @@ def _gate(model, data, device, seed, directory):
         "heldout": heldout,
         "rollout": numeric,
         "paths": ROLLOUT_PATHS,
-        "implementation_id": "audit_fix_v1",
+        "implementation_id": "audit_fix_v3",
     }
     write_json(directory / "gate.json", payload)
     return passed
@@ -259,7 +259,7 @@ def run_ours(task, kind, device, reserve=True, higher=True):
         model = _load_mean(data, kind, seed, lr, best, device)
         gate_path = directory / "gate.json"
         gate_record = json.loads(gate_path.read_text()) if gate_path.is_file() else {}
-        if gate_record.get("implementation_id") != "audit_fix_v1":
+        if gate_record.get("implementation_id") != "audit_fix_v3":
             if CLOCK.stop_now():
                 _defer(directory / "gate", "gate_not_run")
                 continue
@@ -300,11 +300,41 @@ def run_ours(task, kind, device, reserve=True, higher=True):
                 _higher(task_dir, data, kind, seed, lr, device, 3, third_parent, "mse")
     if higher:
         _extended_m3(task_dir, data, kind, lr, device)
-    mean_status = [_status(task_dir / f"s{seed}" / "mean") for seed in MAIN_SEEDS]
-    if failed or any(status in {"failed", "failed_numerical"} for status in mean_status):
+    if failed:
         return "failed"
-    if any(status not in DONE for status in mean_status):
+    if not higher:
+        mean_status = [_status(task_dir / f"s{seed}" / "mean") for seed in MAIN_SEEDS]
+        if any(status in {"failed", "failed_numerical"} for status in mean_status):
+            return "failed"
+        if any(status not in DONE for status in mean_status):
+            return "deferred_walltime"
+        return "completed"
+    deferred = False
+    rejected = False
+    for seed in MAIN_SEEDS:
+        mean_state = _status(task_dir / f"s{seed}" / "mean")
+        if mean_state in {"failed", "failed_numerical"}:
+            return "failed"
+        if mean_state not in DONE:
+            deferred = True
+            continue
+        gate_path = task_dir / f"s{seed}" / "mean" / "gate.json"
+        if not gate_path.is_file() or json.loads(gate_path.read_text()).get("implementation_id") != "audit_fix_v3":
+            deferred = True
+            continue
+        if not json.loads(gate_path.read_text()).get("passed"):
+            rejected = True
+            continue
+        for order in (2, 3):
+            stage = _status(task_dir / f"s{seed}" / f"m{order}" / "bregman")
+            if stage in {"failed", "failed_numerical"}:
+                return "failed"
+            if stage not in DONE:
+                deferred = True
+    if deferred:
         return "deferred_walltime"
+    if rejected:
+        return "gate_rejected"
     return "completed"
 
 

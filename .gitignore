@@ -53,10 +53,12 @@ test_exp/*.txt
 **/write_*report.py
 **/write_*.py
 
-# Cluster launchers stay on this machine.
+# Cluster launchers and CCDB job leftovers stay on this machine.
 *.sbatch
 **/*.sbatch
 slurm-*
+*.err
+login-download*
 
 # Root shims and task lists. The runnable modules are under extra_experiments/.
 /bench/
@@ -80,6 +82,17 @@ extra_experiments/cifar/*.txt
 .idea/
 .vscode/
 *.swp
+
+# downloaded blobs and result sidecars outside runs/
+*.gz
+*.bin
+**/completed.json
+**/failure.json
+**/metrics.json
+**/summary.json
+**/gate.json
+**/chosen_lr.json
+**/*_tasks.txt
 
 # reports and local notes
 cursor_bug_fix.md

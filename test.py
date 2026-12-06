@@ -38,10 +38,9 @@ def emp_pmf_window(samples, lo, hi):
 
 
 def wd1(a, b):
-    a = np.sort(np.asarray(a, dtype=np.float64).reshape(-1))
-    b = np.sort(np.asarray(b, dtype=np.float64).reshape(-1))
-    n = min(a.size, b.size)
-    return float(np.abs(a[:n] - b[:n]).mean())
+    from scipy.stats import wasserstein_distance
+
+    return float(wasserstein_distance(np.asarray(a, dtype=np.float64).reshape(-1), np.asarray(b, dtype=np.float64).reshape(-1)))
 
 
 def l1_window(true_p, emp):
@@ -162,13 +161,17 @@ def style_ax(ax, logy, pmax, n_gen, ks=None, lo=None, hi=None):
 
 def tv_pdf_hist(gen, pdf_fn, lo, hi, bins=256):
     x = np.asarray(gen, dtype=np.float64).reshape(-1)
-    x = x[np.isfinite(x)]
-    hist, edges = np.histogram(x, bins=int(bins), range=(float(lo), float(hi)), density=True)
-    xc = 0.5 * (edges[:-1] + edges[1:])
-    dx = float(edges[1] - edges[0])
-    p = np.asarray(pdf_fn(xc), dtype=np.float64)
-    p = np.where(np.isfinite(p), p, 0.0)
-    return 0.5 * float(np.abs(hist - p).sum() * dx)
+    requested = max(int(x.size), 1)
+    finite = np.isfinite(x)
+    edges = np.linspace(float(lo), float(hi), int(bins) + 1)
+    inside = finite & (x >= edges[0]) & (x <= edges[-1])
+    hist, _edges = np.histogram(x[inside], bins=edges)
+    hist = hist.astype(np.float64) / requested
+    density = np.asarray(pdf_fn(edges), dtype=np.float64)
+    density = np.where(np.isfinite(density), density, 0.0)
+    reference = 0.5 * (density[:-1] + density[1:]) * np.diff(edges)
+    outside = abs((1.0 - hist.sum()) - max(0.0, 1.0 - float(reference.sum())))
+    return 0.5 * float(np.abs(hist - reference).sum() + outside)
 
 
 def load_gens(out_dir, kernels):
@@ -273,11 +276,6 @@ def plot_experiment(out_dir, name=None, kernels=("poisson", "nb", "twopois"), da
         if true_x is not None:
             lo = 0.0
             hi = float(stats.gamma.ppf(MASS, a=1.0, scale=10.0))
-            for g in list(gens.values()) + [true_x]:
-                x = np.asarray(g, dtype=np.float64).reshape(-1)
-                x = x[np.isfinite(x)]
-                if x.size:
-                    hi = max(hi, float(np.quantile(x, 0.995)))
             for k, gen in gens.items():
                 table.append(
                     {

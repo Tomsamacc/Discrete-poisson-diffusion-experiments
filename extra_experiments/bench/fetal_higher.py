@@ -43,7 +43,9 @@ class FrozenHigher(nn.Module):
     def moments(self, feat):
         a1 = F.softplus(self.readout(feat))
         a2 = a1.square() + F.softplus(self.head2(feat))
-        lower = torch.where(a1 > 1e-6, a2.square() / a1.clamp_min(1e-6), a1.pow(3))
+        positive = a1 > 0
+        lower = torch.full_like(a1, float("inf"))
+        lower = torch.where(positive, a2.square() / a1, lower)
         a3 = lower + F.softplus(self.head3(feat))
         return a1, a2, a3
 
@@ -195,8 +197,9 @@ def summarize(generated, train, test):
     scale = np.sqrt(np.maximum(train.var(0), 1.0))
     gs = (gen - center) / scale
     rs = (ref - center) / scale
+    train_s = (np.asarray(train, dtype=np.float64) - center) / scale
     subset = min(2000, gs.shape[0])
-    gamma = median_gamma(train.astype(np.float64), seed=2026)
+    gamma = median_gamma(train_s, seed=2026)
     rng = np.random.default_rng(20261125)
     gi = rng.choice(gs.shape[0], size=subset, replace=False)
     ri = rng.choice(rs.shape[0], size=subset, replace=False)

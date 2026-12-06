@@ -458,7 +458,7 @@ def main():
         "datasets": list(names),
         "quantity": "sum over steps of E[one-step TV] under the exact forward marginal. Ideal oracle kernels, no clamps.",
         "orders": {"poisson": "path TV ~ 1/T", "nb": "path TV ~ 1/T^2", "twopois": "path TV ~ 1/T^3"},
-        "budget": "poisson sums h^2 E[v]. nb sums h^3 E[|c3|]. twopois sums h^4 E[|c4|]. These are the moment factors in the local expansion, not a proof of the constant.",
+        "budget": "poisson sums h^2 E[v]. nb sums h^3 E[|delta3|]. twopois sums h^4 E[|delta4|]. delta3/delta4 are kernel residuals, not central moments. These are local one-step factors, not a joint-trajectory TV for correlated vectors.",
         "exact_cases": "gamma_ltj with the NB kernel is the exact transition, so its path TV should sit on the numerical floor.",
         "verdicts": fitted,
         "n_rows": len(rows),

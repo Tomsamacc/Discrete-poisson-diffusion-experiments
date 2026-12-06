@@ -249,6 +249,22 @@ def sample(prepared, h, generator=None):
     return out.reshape(prepared["shape"])
 
 
+def _log_rising_factorial(count, shape):
+    """log Gamma(shape+count)-log Gamma(shape) without subtracting two huge logs."""
+    count = count.to(dtype=torch.float64)
+    shape = shape.to(dtype=torch.float64)
+    rising = torch.zeros_like(count)
+    if not bool((count > 0).any()):
+        return rising
+    largest = int(count.max().item())
+    if largest > 4096:
+        return torch.lgamma(shape + count) - torch.lgamma(shape)
+    rising = torch.where(count > 0, count * torch.log(shape), rising)
+    for step in range(largest):
+        rising = rising + torch.where(count > step, torch.log1p(float(step) / shape), torch.zeros_like(rising))
+    return rising
+
+
 def _poisson_log_prob(k, rate):
     k = k.double()
     rate = rate.double()
@@ -277,8 +293,7 @@ def log_prob(prepared, increment, h):
         log_success = -torch.log1p(huse / rate)
         log_jump = torch.log(huse) - torch.log(rate) + log_success
         got = (
-            torch.lgamma(kk + shape)
-            - torch.lgamma(shape)
+            _log_rising_factorial(kk, shape)
             - torch.lgamma(kk + 1.0)
             + shape * log_success
             + torch.where(kk == 0, torch.zeros_like(kk), kk * log_jump)

@@ -63,23 +63,24 @@ def kernel_residuals(m1, m2, m3, m4):
     m2 = np.asarray(m2, dtype=np.float64)
     m3 = np.asarray(m3, dtype=np.float64)
     m4 = np.asarray(m4, dtype=np.float64)
-    delta3 = np.array(m3, copy=True)
-    scale = np.maximum(np.maximum(np.abs(m2), np.abs(m4)), 1.0)
-    tol = 256.0 * np.finfo(np.float64).eps * scale
-    positive = m1 > tol
-    delta3[positive] = (
-        m3[positive] + m1[positive] * m2[positive] - 2.0 * np.square(m2[positive]) / m1[positive]
-    )
-    variance = m2 - np.square(m1)
-    delta4 = np.zeros_like(m4)
-    active = variance > tol
+    eps = 256.0 * np.finfo(np.float64).eps
+    intensity = np.maximum(np.abs(m1), np.sqrt(np.maximum(np.abs(m2), 0.0)))
+    unit = np.where(intensity > 0.0, intensity, 1.0)
+    n1 = m1 / unit
+    n2 = m2 / np.square(unit)
+    n3 = m3 / np.power(unit, 3)
+    n4 = m4 / np.power(unit, 4)
+    variance = n2 - np.square(n1)
+    positive = np.isfinite(n1) & (n1 > 0.0) & (np.square(n1) > eps * np.maximum(np.abs(n2), 0.0))
+    delta3 = np.array(n3, copy=True)
+    delta3[positive] = n3[positive] + n1[positive] * n2[positive] - 2.0 * np.square(n2[positive]) / n1[positive]
+    delta4 = np.zeros_like(n4)
+    active = np.isfinite(variance) & (variance > eps * np.maximum(np.abs(n2), np.square(n1)))
     matched = (
-        np.square(m3[active])
-        - 2.0 * m1[active] * m2[active] * m3[active]
-        + np.power(m2[active], 3)
+        np.square(n3[active]) - 2.0 * n1[active] * n2[active] * n3[active] + np.power(n2[active], 3)
     ) / variance[active]
-    delta4[active] = m4[active] - matched
-    return delta3, delta4
+    delta4[active] = n4[active] - matched
+    return delta3 * np.power(unit, 3), delta4 * np.power(unit, 4)
 
 
 def central_moments(m1, m2, m3, m4):
@@ -99,7 +100,7 @@ def two_point(m1, m2, m3, clamp):
     sigma = np.sqrt(v)
     g = c3 / np.maximum(sigma ** 3, 1e-12)
     w_raw = 0.5 * (1.0 + g / np.sqrt(g * g + 4.0))
-    moment_scale = np.maximum(np.abs(m2), 1.0)
+    moment_scale = np.maximum(np.abs(m2), np.square(np.maximum(m1, 0.0)))
     thin = (m1 <= 0.0) | (v_raw <= 256.0 * np.finfo(np.float64).eps * moment_scale)
     if clamp:
         w = np.clip(w_raw, 1e-4, 1.0 - 1e-4)

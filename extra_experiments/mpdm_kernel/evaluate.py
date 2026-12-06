@@ -1,5 +1,7 @@
 """Same-checkpoint kernel evaluation. Finished files are skipped."""
 
+import json
+
 import numpy as np
 import torch
 
@@ -10,6 +12,40 @@ from mpdm_kernel.metrics import clipped_image_metrics, wasserstein2
 from mpdm_kernel.models import ToyMoments
 from mpdm_kernel.sample import rollout
 from mpdm_kernel.spec import DENOISE_A, KERNELS, RUN
+
+
+def _current_eval(marker):
+    if not marker.is_file():
+        return False
+    record = json.loads(marker.read_text())
+    if record.get("implementation_id") != "audit_fix_v3":
+        return False
+    return all((marker.parent / f"{name}.json").is_file() for name in ("state", "last", "terminal"))
+
+
+def _keep_previous_marker(marker):
+    if not marker.is_file():
+        return
+    record = json.loads(marker.read_text())
+    if record.get("implementation_id") == "audit_fix_v3":
+        return
+    legacy = marker.parent.with_name(marker.parent.name + "_legacy_" + str(record.get("implementation_id", "unknown")))
+    if not legacy.exists():
+        marker.parent.rename(legacy)
+
+
+def _aggregate_rollouts(summaries):
+    out = {"n_rollouts": len(summaries)}
+    for key in ("failure_count", "limit", "infeasible", "float_fix", "forward_calls"):
+        out[key] = int(sum(int(item.get(key, 0)) for item in summaries))
+    for key in ("transition_seconds", "terminal_seconds"):
+        out[key] = float(sum(float(item.get(key, 0.0)) for item in summaries))
+    errors = [float(item.get("max_abs_mean_error", 0.0)) for item in summaries]
+    out["max_abs_mean_error"] = max(errors) if errors else 0.0
+    if summaries:
+        out["forwards_per_path_state"] = summaries[0].get("forwards_per_path_state")
+        out["forwards_per_path_terminal"] = summaries[0].get("forwards_per_path_terminal")
+    return out
 
 
 def _summary_numbers(summary):
@@ -80,10 +116,11 @@ def evaluate_image(adapter, seed, device, clock, steps=(128,)):
                     if destination.is_file():
                         continue
                 destination_marker = root / "eval" / f"a{int(exposure)}" / f"N{number}" / kind / "completed.json"
-                if destination_marker.is_file():
+                if _current_eval(destination_marker):
                     continue
+                _keep_previous_marker(destination_marker)
                 collected = {name: [] for name in ("state", "last", "terminal")}
-                failed_count = 0
+                failed_rows = []
                 summaries = []
                 for image_index in range(observed.shape[0]):
                     for copy_index in range(observed.shape[1]):
@@ -102,36 +139,35 @@ def evaluate_image(adapter, seed, device, clock, steps=(128,)):
                             exposure=float(exposure),
                             device=device,
                         )
-                        failed_count += int(failed.sum())
+                        failed_rows.append(np.asarray(failed, dtype=bool).reshape(-1))
                         summaries.append(summary)
                         for name in collected:
                             collected[name].append(readouts[name].detach().cpu().numpy())
-                aggregate = {
-                    "n_rollouts": len(summaries),
-                    "failure_count": int(sum(int(item.get("failure_count", 0)) for item in summaries)),
-                    "limit": int(sum(int(item.get("limit", 0)) for item in summaries)),
-                    "infeasible": int(sum(int(item.get("infeasible", 0)) for item in summaries)),
-                    "float_fix": int(sum(int(item.get("float_fix", 0)) for item in summaries)),
-                }
+                aggregate = _aggregate_rollouts(summaries)
+                transition = np.concatenate(failed_rows) if failed_rows else np.zeros(0, dtype=bool)
                 readout_ok = True
+                union_count = int(transition.sum())
                 for name, pieces in collected.items():
                     estimate = np.concatenate(pieces, axis=0)
+                    finite = np.isfinite(estimate).reshape(estimate.shape[0], -1).all(axis=1)
+                    union = np.logical_or(transition[: finite.size], ~finite)
                     metrics = clipped_image_metrics(estimate, np.repeat(truth, observed.shape[1], axis=0))
-                    readout_failures = int(metrics.get("failure_count") or 0)
-                    metrics["readout_failure_count"] = readout_failures
-                    metrics["transition_failure_count"] = int(failed_count)
-                    metrics["failure_count"] = int(failed_count) + readout_failures
-                    metrics["qualifies_for_main_result"] = failed_count == 0 and bool(metrics.get("qualifies_for_main_result"))
+                    metrics["readout_failure_count"] = int((~finite).sum())
+                    metrics["transition_failure_count"] = int(transition.sum())
+                    metrics["failure_count"] = int(union.sum())
+                    metrics["requested_n"] = int(finite.size)
+                    metrics["qualifies_for_main_result"] = bool(union.sum() == 0)
                     metrics["rollout"] = aggregate
+                    union_count = int(union.sum())
                     readout_ok = readout_ok and bool(metrics["qualifies_for_main_result"])
                     write_json(root / "eval" / f"a{int(exposure)}" / f"N{number}" / kind / f"{name}.json", metrics)
-                qualifies = failed_count == 0 and readout_ok
+                qualifies = readout_ok and union_count == 0
                 write_json(destination_marker, {
                     "status": "completed" if qualifies else "failed_sampling",
                     "qualifies_for_main_result": qualifies,
-                    "failure_count": int(aggregate["failure_count"]),
-                    "transition_failure_count": int(failed_count),
+                    "failure_count": union_count,
+                    "transition_failure_count": int(transition.sum()),
                     "n": int(observed.shape[0] * observed.shape[1]),
-                    "implementation_id": "audit_fix_v2",
+                    "implementation_id": "audit_fix_v3",
                 })
                 print({"eval_image": adapter, "seed": seed, "a": exposure, "N": number, "kernel": kind}, flush=True)

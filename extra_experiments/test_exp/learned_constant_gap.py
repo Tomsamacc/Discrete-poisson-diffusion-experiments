@@ -9,7 +9,7 @@ import torch
 from scipy import stats
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parent
+ROOT = HERE.parent.parent if HERE.parent.name == "extra_experiments" else HERE.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 if str(HERE) not in sys.path:
@@ -79,8 +79,8 @@ def sample_law(model, args, kernel, gammas, n, batch, seed, dataset, atoms, log_
     g_last = float(gammas[-1].item())
     counts = []
     scaled = []
-    nfe_per = 1 if kernel in ("poisson", "twopois") else 2
     nfe = 0
+    diagnostic_forwards = 0
     fb = 0
     fb_n = 0
     on = {"h_abs_m": np.zeros(3), "weight": 0.0}
@@ -97,11 +97,12 @@ def sample_law(model, args, kernel, gammas, n, batch, seed, dataset, atoms, log_
             moms = posterior_moments(model, z, g, args, order=order)
             hat = [m.detach().cpu().numpy().reshape(-1) for m in moms]
             star = oracle_moments(dataset, z.detach().cpu().numpy().reshape(-1), g, atoms, log_w)
+            diagnostic_forwards += b
             for k in range(min(order, len(hat), len(star))):
-                on["h_abs_m"][k] += float(h) * float(np.mean(np.abs(hat[k] - star[k])))
-            on["weight"] += float(h)
+                on["h_abs_m"][k] += float(h) * float(np.sum(np.abs(hat[k] - star[k])))
+            on["weight"] += float(h) * b
             z = reverse_step(model, z, g, h, kernel, args, stats=stats)
-            nfe += nfe_per * b
+            nfe += b
             if stats is not None:
                 fb += int(stats.get("fallback", 0))
                 fb_n += int(stats.get("n", 0))
@@ -115,8 +116,9 @@ def sample_law(model, args, kernel, gammas, n, batch, seed, dataset, atoms, log_
         "nfe": nfe,
         "runtime_sec": time.perf_counter() - t0,
         "fallback_frac": None if fb_n == 0 else fb / fb_n,
-        "on_policy_sum_h_abs": on["h_abs_m"].tolist(),
-        "on_policy_sum_h": float(on["weight"]),
+        "on_policy_sum_h_abs": (on["h_abs_m"] / max(int(n), 1)).tolist(),
+        "on_policy_sum_h": float(on["weight"]) / max(int(n), 1),
+        "diagnostic_forwards": int(diagnostic_forwards),
         "gamma_last": g_last,
     }
 
@@ -190,10 +192,7 @@ def count_metrics(dataset, counts):
         ref = rng.poisson(GMAX * x)
     window = 0.5 * float(np.abs(emp - exact[: emp.size] if exact.size >= emp.size else np.pad(exact, (0, emp.size - exact.size))).sum())
     gen_over = float(np.mean(~inside))
-    ref_s = np.sort(np.asarray(ref, dtype=np.float64))
-    got_s = np.sort(counts.astype(np.float64))
-    n = min(ref_s.size, got_s.size)
-    wd = float(np.mean(np.abs(ref_s[:n] - got_s[:n]))) if n else None
+    wd = float(stats.wasserstein_distance(np.asarray(counts, dtype=np.float64), np.asarray(ref, dtype=np.float64))) if counts.size and np.size(ref) else None
     return {
         "count_tv_window": window,
         "count_overflow_gen": gen_over,
@@ -288,7 +287,7 @@ def main():
                             "power": power,
                             "kernel": kernel,
                             "n_samples": 10000,
-                            "nb_variance": "sample.reverse_step uses m(z)m(z+1)-m(z)^2, not the m2 head",
+                            "nb_variance": "one model forward is counted per reverse step; NB is not charged as two forwards",
                             "twopois": "posterior_moments heads through two_pois_gap",
                             "state_source_on_policy": "approx_onpolicy",
                             **{k: sampled[k] for k in ("nfe", "runtime_sec", "fallback_frac", "on_policy_sum_h_abs", "on_policy_sum_h", "gamma_last")},
