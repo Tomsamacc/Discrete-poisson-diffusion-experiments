@@ -50,9 +50,9 @@ def parameters(kind, m1, m2, m3):
     second = m2.to(dtype=torch.float64)
     variance = second - mean.square()
     negative = variance < -tol
-    small = (~negative) & (variance <= (LIMIT_VARIANCE * scale))
-    zero_consistent = zero & torch.isfinite(second) & (second.abs() <= tol)
-    out["limit"] = zero_consistent | (finite_positive & small & torch.isfinite(second))
+    point_variance = (~negative) & (variance.abs() <= tol) & torch.isfinite(second)
+    zero_consistent = zero & point_variance & (second.abs() <= tol)
+    out["limit"] = torch.where(zero, zero_consistent, point_variance & finite_positive)
     if kind == "nb":
         active = finite_positive & ~zero & ~negative & ~out["limit"] & torch.isfinite(second) & (variance > 0)
         shape = torch.ones_like(mean)

@@ -31,7 +31,10 @@ def w2_empirical(x, y):
     try:
         import ot
 
-        return float(np.sqrt(max(ot.emd2(a, b, d2), 0.0)))
+        emd2 = getattr(ot, "emd2", None)
+        if not callable(emd2):
+            raise ImportError("ot.emd2 is not available")
+        return float(np.sqrt(max(emd2(a, b, d2), 0.0)))
     except ImportError:
         if n != m:
             raise RuntimeError("w2 unavailable: POT is not installed and the two samples have different sizes")

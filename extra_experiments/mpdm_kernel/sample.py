@@ -36,10 +36,19 @@ def rollout(model, kind, gamma_grid, number, shape, adapter, generator, y=None, 
         bad = prepared["infeasible"]
         if bad.ndim > 1:
             bad = bad.flatten(1).any(dim=1)
-        failed = failed | bad | (~torch.isfinite(draw).flatten(1).any(dim=1) if draw.ndim > 1 else ~torch.isfinite(draw))
+        coordinate_bad = (~torch.isfinite(draw)) | (draw < 0)
+        row_bad = bad | coordinate_bad.flatten(1).any(dim=1)
+        failed = failed | row_bad
         previous = state
-        state = previous + torch.nan_to_num(draw, nan=0.0, posinf=0.0, neginf=0.0)
-        state = torch.where(failed.view(-1, *([1] * (state.ndim - 1))), previous, state)
+        safe = torch.where(row_bad.view(-1, *([1] * (draw.ndim - 1))), torch.zeros_like(draw), draw)
+        updated = previous + safe
+        state_bad = (
+            (~torch.isfinite(updated)).flatten(1).any(dim=1)
+            | (updated < 0).flatten(1).any(dim=1)
+            | (updated < previous).flatten(1).any(dim=1)
+        )
+        failed = failed | state_bad
+        state = torch.where(failed.view(-1, *([1] * (state.ndim - 1))), previous, updated)
         summary["limit"] += int(prepared["limit"].sum())
         summary["float_fix"] += int(prepared["float_fix"].sum())
         summary["infeasible"] += int(prepared["infeasible"].sum())
@@ -66,6 +75,8 @@ def rollout(model, kind, gamma_grid, number, shape, adapter, generator, y=None, 
     terminal_seconds = time.perf_counter() - started
     forwards += int(state.shape[0])
     terminal = mapped["m1"].detach()
+    terminal_bad = (~torch.isfinite(terminal)).flatten(1).any(dim=1)
+    failed = failed | terminal_bad
     denominator = float(grid[-1])
     readouts = {
         "state": (state / denominator).detach(),

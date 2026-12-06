@@ -300,7 +300,12 @@ def run_ours(task, kind, device, reserve=True, higher=True):
                 _higher(task_dir, data, kind, seed, lr, device, 3, third_parent, "mse")
     if higher:
         _extended_m3(task_dir, data, kind, lr, device)
-    return "failed" if failed else "completed"
+    mean_status = [_status(task_dir / f"s{seed}" / "mean") for seed in MAIN_SEEDS]
+    if failed or any(status in {"failed", "failed_numerical"} for status in mean_status):
+        return "failed"
+    if any(status not in DONE for status in mean_status):
+        return "deferred_walltime"
+    return "completed"
 
 
 def _save_count_samples(directory, samples, source, reference, reference_ids, bandwidth, trace, nfe):

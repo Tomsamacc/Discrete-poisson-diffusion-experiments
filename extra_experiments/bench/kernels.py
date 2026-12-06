@@ -274,13 +274,14 @@ def log_prob(prepared, increment, h):
         shape = params["shape"][nb_mask]
         rate = params["rate"][nb_mask]
         huse = hh[nb_mask]
-        den = rate + huse
+        log_success = -torch.log1p(huse / rate)
+        log_jump = torch.log(huse) - torch.log(rate) + log_success
         got = (
             torch.lgamma(kk + shape)
             - torch.lgamma(shape)
             - torch.lgamma(kk + 1.0)
-            + shape * (rate.log() - den.log())
-            + torch.xlogy(kk, huse / den)
+            + shape * log_success
+            + torch.where(kk == 0, torch.zeros_like(kk), kk * log_jump)
         )
         lp[nb_mask] = got
     two_mask = mode == MODE_TWOPOIS

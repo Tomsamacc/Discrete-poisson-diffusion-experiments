@@ -65,20 +65,13 @@ def cifar_maps(pred, z, gamma, param, link, gmin, prior=None):
             q = torch.sigmoid(a)
             base = m1_out.detach() if param == "valid_shape_sg" else m1_out
             if k == 2:
-                span = (base - base.square()).clamp_min(0)
-                mk = base.square() + span * q
+                q2_out = q
+                mk = base * (base + (1.0 - base) * q)
                 m2_out = mk
             else:
-                edge = 1e-6
-                safe = base.clamp(edge, 1.0 - edge)
-                hankel = m2_out.square() / safe
-                width = (1.0 - safe).clamp_min(edge)
-                upper = m2_out - (safe - m2_out).square() / width
-                upper = torch.maximum(upper, hankel)
-                lower = hankel
-                mk = lower + (upper - lower).clamp_min(0) * q
-                mk = torch.where(base <= edge, torch.zeros_like(mk), mk)
-                mk = torch.where(base >= 1.0 - edge, torch.ones_like(mk), mk)
+                gap = q2_out * (1.0 - q2_out)
+                anchor = base + (1.0 - base) * q2_out
+                mk = base * anchor.square() + base * (1.0 - base) * gap * q
             sk = (mk.clamp_min(1e-12).log() - log_c).exp()
         else:
             raise ValueError(param)

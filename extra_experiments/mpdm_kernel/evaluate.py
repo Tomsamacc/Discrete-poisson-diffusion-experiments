@@ -84,7 +84,7 @@ def evaluate_image(adapter, seed, device, clock, steps=(128,)):
                     continue
                 collected = {name: [] for name in ("state", "last", "terminal")}
                 failed_count = 0
-                summary = None
+                summaries = []
                 for image_index in range(observed.shape[0]):
                     for copy_index in range(observed.shape[1]):
                         generator = torch.Generator(device=device)
@@ -103,19 +103,35 @@ def evaluate_image(adapter, seed, device, clock, steps=(128,)):
                             device=device,
                         )
                         failed_count += int(failed.sum())
+                        summaries.append(summary)
                         for name in collected:
                             collected[name].append(readouts[name].detach().cpu().numpy())
+                aggregate = {
+                    "n_rollouts": len(summaries),
+                    "failure_count": int(sum(int(item.get("failure_count", 0)) for item in summaries)),
+                    "limit": int(sum(int(item.get("limit", 0)) for item in summaries)),
+                    "infeasible": int(sum(int(item.get("infeasible", 0)) for item in summaries)),
+                    "float_fix": int(sum(int(item.get("float_fix", 0)) for item in summaries)),
+                }
+                readout_ok = True
                 for name, pieces in collected.items():
                     estimate = np.concatenate(pieces, axis=0)
                     metrics = clipped_image_metrics(estimate, np.repeat(truth, observed.shape[1], axis=0))
-                    metrics["failure_count"] = failed_count
-                    metrics["rollout"] = _summary_numbers(summary)
+                    readout_failures = int(metrics.get("failure_count") or 0)
+                    metrics["readout_failure_count"] = readout_failures
+                    metrics["transition_failure_count"] = int(failed_count)
+                    metrics["failure_count"] = int(failed_count) + readout_failures
+                    metrics["qualifies_for_main_result"] = failed_count == 0 and bool(metrics.get("qualifies_for_main_result"))
+                    metrics["rollout"] = aggregate
+                    readout_ok = readout_ok and bool(metrics["qualifies_for_main_result"])
                     write_json(root / "eval" / f"a{int(exposure)}" / f"N{number}" / kind / f"{name}.json", metrics)
+                qualifies = failed_count == 0 and readout_ok
                 write_json(destination_marker, {
-                    "status": "completed" if failed_count == 0 else "failed_sampling",
-                    "qualifies_for_main_result": failed_count == 0,
-                    "failure_count": int(failed_count),
+                    "status": "completed" if qualifies else "failed_sampling",
+                    "qualifies_for_main_result": qualifies,
+                    "failure_count": int(aggregate["failure_count"]),
+                    "transition_failure_count": int(failed_count),
                     "n": int(observed.shape[0] * observed.shape[1]),
-                    "implementation_id": "audit_fix_v1",
+                    "implementation_id": "audit_fix_v2",
                 })
                 print({"eval_image": adapter, "seed": seed, "a": exposure, "N": number, "kernel": kind}, flush=True)

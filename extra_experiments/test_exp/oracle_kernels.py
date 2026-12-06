@@ -64,13 +64,15 @@ def kernel_residuals(m1, m2, m3, m4):
     m3 = np.asarray(m3, dtype=np.float64)
     m4 = np.asarray(m4, dtype=np.float64)
     delta3 = np.array(m3, copy=True)
-    positive = m1 > 1e-12
+    scale = np.maximum(np.maximum(np.abs(m2), np.abs(m4)), 1.0)
+    tol = 256.0 * np.finfo(np.float64).eps * scale
+    positive = m1 > tol
     delta3[positive] = (
         m3[positive] + m1[positive] * m2[positive] - 2.0 * np.square(m2[positive]) / m1[positive]
     )
     variance = m2 - np.square(m1)
     delta4 = np.zeros_like(m4)
-    active = variance > 1e-12
+    active = variance > tol
     matched = (
         np.square(m3[active])
         - 2.0 * m1[active] * m2[active] * m3[active]
@@ -97,7 +99,8 @@ def two_point(m1, m2, m3, clamp):
     sigma = np.sqrt(v)
     g = c3 / np.maximum(sigma ** 3, 1e-12)
     w_raw = 0.5 * (1.0 + g / np.sqrt(g * g + 4.0))
-    thin = (m1 <= 0.0) | (v <= 1e-8 * np.maximum(m1, 1e-8))
+    moment_scale = np.maximum(np.abs(m2), 1.0)
+    thin = (m1 <= 0.0) | (v_raw <= 256.0 * np.finfo(np.float64).eps * moment_scale)
     if clamp:
         w = np.clip(w_raw, 1e-4, 1.0 - 1e-4)
     else:

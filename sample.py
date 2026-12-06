@@ -305,12 +305,13 @@ def two_pois_moment_flags(m1, m2, m3):
 def nb_gap(m, v, h):
     mean_k = (h * m).clamp_min(0.0)
     pois = torch.poisson(mean_k)
-    m_safe = m.clamp_min(1e-8)
+    positive = m > 0
+    m_use = torch.where(positive, m, torch.ones_like(m))
     v_safe = v.clamp_min(0.0)
-    thin = (m <= 0) | (v_safe <= 1e-8 * m_safe)
-    requested = m_safe * m_safe / v_safe.clamp_min(1e-12)
+    thin = (~positive) | (v_safe <= 1e-8 * m_use)
+    requested = m_use * m_use / v_safe.clamp_min(1e-30)
     r = requested.clamp(1e-4, 1e6)
-    rate = r / m_safe
+    rate = r / m_use
     ok = (~thin) & torch.isfinite(r) & torch.isfinite(rate) & torch.isfinite(m) & torch.isfinite(v)
     r = torch.where(ok, r, torch.ones_like(r))
     rate = torch.where(ok, rate, torch.ones_like(rate))

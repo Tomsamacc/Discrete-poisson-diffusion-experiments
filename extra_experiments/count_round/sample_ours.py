@@ -94,7 +94,7 @@ def _increment(model, z, mean, mapped, kernel, step, generator):
     invalid = prepared["flags"]["invalid"].reshape_as(mean)
     increment = sample(prepared, step, generator=generator).reshape_as(z)
     row_bad = bad_coord.any(dim=1) | invalid.any(dim=1) | ~torch.isfinite(increment).all(dim=1) | (increment < 0).any(dim=1)
-    kept = torch.zeros_like(z)
+    kept = torch.zeros_like(increment)
     alive = ~row_bad
     if bool(alive.any()):
         kept[alive] = increment[alive]
@@ -103,14 +103,23 @@ def _increment(model, z, mean, mapped, kernel, step, generator):
 
 def physical_counts(continuous):
     """Validate before any integer cast. Oversized finite values stay failures."""
-    values = continuous.detach()
-    finite = torch.isfinite(values).all(dim=1) & (values >= 0).all(dim=1)
-    limit = torch.iinfo(torch.int64).max
-    in_range = finite & (values <= limit).all(dim=1)
+    values = continuous.detach().to(dtype=torch.float64)
+    upper = torch.tensor(float(2**63), dtype=torch.float64, device=values.device)
+    finite = torch.isfinite(values).all(dim=1) & (values >= 0).all(dim=1) & (values < upper).all(dim=1)
+    rounded_float = torch.round(values)
+    finite = finite & torch.isfinite(rounded_float).all(dim=1) & (rounded_float >= 0).all(dim=1) & (rounded_float < upper).all(dim=1)
     rounded = torch.full(values.shape, -1, dtype=torch.int64, device="cpu")
-    if bool(in_range.any()):
-        rounded[in_range.detach().cpu()] = torch.round(values[in_range]).to(dtype=torch.int64).detach().cpu()
-    return rounded, ~in_range
+    if bool(finite.any()):
+        chosen = rounded_float[finite].to(dtype=torch.int64).detach().cpu()
+        restored = chosen.to(dtype=torch.float64)
+        agree = restored == rounded_float[finite].detach().cpu()
+        if agree.ndim > 1:
+            agree = agree.all(dim=1)
+        finite_cpu = finite.detach().cpu().clone()
+        finite_cpu[finite.detach().cpu()] = agree
+        rounded[finite_cpu] = chosen[agree]
+        finite = finite_cpu.to(device=values.device)
+    return rounded, ~finite
 
 
 def generate(model, scale, n, nfe, kernel, seed, device, batch=32):

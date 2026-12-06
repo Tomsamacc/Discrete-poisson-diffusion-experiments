@@ -219,7 +219,8 @@ def step_states(prior, gamma):
 def step_stats(prior, gamma, h):
     z, mass, miss, atoms, weights, rate0 = step_states(prior, gamma)
     post, moms = moments_of(prior["kind"], z, gamma, atoms, weights, rate0)
-    v, c3, c4 = ok.central_moments(moms[0], moms[1], moms[2], moms[3])
+    v, _central3, _central4 = ok.central_moments(moms[0], moms[1], moms[2], moms[3])
+    delta3, delta4 = ok.kernel_residuals(moms[0], moms[1], moms[2], moms[3])
     h = float(h)
     kmax = 20
     for kernel in KERNELS:
@@ -227,8 +228,8 @@ def step_stats(prior, gamma, h):
     qe, te = exact_jump(prior["kind"], post, atoms, z, gamma, h, rate0, kmax)
     factor = {
         "poisson": (h ** 2) * v,
-        "nb": (h ** 3) * np.abs(c3),
-        "twopois": (h ** 4) * np.abs(c4),
+        "nb": (h ** 3) * np.abs(delta3),
+        "twopois": (h ** 4) * np.abs(delta4),
     }
     out = {}
     for kernel in KERNELS:
