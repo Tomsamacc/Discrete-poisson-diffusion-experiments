@@ -167,10 +167,14 @@ def tv_pdf_hist(gen, pdf_fn, lo, hi, bins=256):
     inside = finite & (x >= edges[0]) & (x <= edges[-1])
     hist, _edges = np.histogram(x[inside], bins=edges)
     hist = hist.astype(np.float64) / requested
-    density = np.asarray(pdf_fn(edges), dtype=np.float64)
-    density = np.where(np.isfinite(density), density, 0.0)
-    reference = 0.5 * (density[:-1] + density[1:]) * np.diff(edges)
-    outside = abs((1.0 - hist.sum()) - max(0.0, 1.0 - float(reference.sum())))
+    if pdf_fn is true_pdf_gamma:
+        reference = stats.gamma.cdf(edges[1:], a=1.0, scale=10.0) - stats.gamma.cdf(edges[:-1], a=1.0, scale=10.0)
+    else:
+        density = np.asarray(pdf_fn(edges), dtype=np.float64)
+        density = np.where(np.isfinite(density), density, 0.0)
+        reference = 0.5 * (density[:-1] + density[1:]) * np.diff(edges)
+    outside = abs((1.0 - hist.sum()) - max(0.0, 1.0 - float(np.clip(reference, 0.0, None).sum())))
+    reference = np.clip(reference, 0.0, None)
     return 0.5 * float(np.abs(hist - reference).sum() + outside)
 
 

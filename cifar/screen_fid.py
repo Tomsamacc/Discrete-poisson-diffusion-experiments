@@ -51,8 +51,21 @@ def cases():
             continue
         for folder in sorted(p for p in root.iterdir() if p.is_dir()):
             ckpt = folder / "best_ema.pt"
-            if ckpt.is_file() and (folder / "finished.json").is_file():
-                rows.append((f"{prefix}_{folder.name}", ckpt))
+            finished = folder / "finished.json"
+            if not ckpt.is_file() or not finished.is_file():
+                continue
+            try:
+                record = json.loads(finished.read_text())
+            except json.JSONDecodeError:
+                record = {}
+            if record.get("qualifies_for_main_result") is False or record.get("reason") in {
+                "nonfinite",
+                "nonfinite_grad",
+                "nonfinite_param",
+                "nonfinite_val",
+            }:
+                continue
+            rows.append((f"{prefix}_{folder.name}", ckpt))
     return rows
 
 
@@ -125,7 +138,25 @@ def main():
                 xhat, stats = generate(model, spec, N, kernel, 100, 100.0, gmin, device, batch=16)
                 shown = clip_image(xhat)
                 np.save(gen_path, (shown * 255.0).round().to(torch.uint8).numpy())
-            feat = features(net, (shown * 255.0).round().to(torch.uint8), device)
+            saved = (shown * 255.0).round().to(torch.uint8)
+            flat = saved.reshape(saved.shape[0], -1)
+            unique_images = len({row.cpu().numpy().tobytes() for row in flat})
+            if unique_images <= 1:
+                payload = {
+                    "fid": None,
+                    "n": int(shown.shape[0]),
+                    "ref": "cifar10_train_50000",
+                    "kernel": kernel,
+                    "ckpt": str(ckpt),
+                    "stats": stats,
+                    "unique_images": int(unique_images),
+                    "qualifies_for_main_result": False,
+                    "reason": "saved_uint8_has_one_unique_image",
+                }
+                metrics_path.write_text(json.dumps(payload) + "\n")
+                print(f"reject {name} {kernel}: one unique image", flush=True)
+                continue
+            feat = features(net, saved, device)
             score = frechet(feat.mean(axis=0), np.cov(feat, rowvar=False), mu, sigma)
             payload = {
                 "fid": score,

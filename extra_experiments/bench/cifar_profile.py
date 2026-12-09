@@ -80,6 +80,9 @@ def finish_stats(stats):
     n = max(int(stats["n"]), 1)
     for key in ("mode_poisson", "mode_nb", "mode_twopois", "invalid", "fallback", "degenerate", "shape_cap", "corrected_atom", "extreme_weight"):
         out[key + "_fraction"] = float(stats[key]) / n
+    numeric = [value for value in out.values() if isinstance(value, (float, np.floating))]
+    out["diagnostics_finite"] = bool(numeric) and all(np.isfinite(value) for value in numeric)
+    out["path_failure_count"] = int(stats.get("invalid", 0))
     return out
 
 
@@ -134,9 +137,9 @@ def generate(model, spec, kernel, steps, n, batch, gamma_max, power, gmin, devic
     return torch.cat(outs, 0), info
 
 
-def time_kernel(model, spec, kernel, steps, batch, gamma_max, power, gmin, device):
+def time_kernel(model, spec, kernel, steps, batch, gamma_max, power, gmin, device, decoder="terminal_mean"):
     seed_all(29001)
-    generate(model, spec, kernel, steps, batch, batch, gamma_max, power, gmin, device, False)
+    generate(model, spec, kernel, steps, batch, batch, gamma_max, power, gmin, device, False, decoder)
     records = []
     peaks = []
     for repeat in range(3):
@@ -145,7 +148,7 @@ def time_kernel(model, spec, kernel, steps, batch, gamma_max, power, gmin, devic
         torch.cuda.reset_peak_memory_stats(device)
         torch.cuda.synchronize(device)
         t0 = time.perf_counter()
-        generate(model, spec, kernel, steps, batch * 2, batch, gamma_max, power, gmin, device, False)
+        generate(model, spec, kernel, steps, batch * 2, batch, gamma_max, power, gmin, device, False, decoder)
         torch.cuda.synchronize(device)
         records.append(time.perf_counter() - t0)
         peaks.append(int(torch.cuda.max_memory_allocated(device)))
@@ -155,6 +158,8 @@ def time_kernel(model, spec, kernel, steps, batch, gamma_max, power, gmin, devic
         "median_seconds": float(np.median(records)),
         "median_examples_per_second": float((batch * 2) / np.median(records)),
         "peak_memory_bytes": peaks,
+        "decoder": decoder,
+        "actual_nfe": int(steps) + (1 if decoder == "terminal_mean" else 0),
     }
 
 
@@ -173,6 +178,13 @@ def main():
         raise SystemExit("cuda required")
     ckpt = Path(args.checkpoint)
     checkpoint_sha = sha256_file(ckpt)
+    blob = torch.load(ckpt, map_location="cpu", weights_only=False)
+    spec = blob["spec"]
+    if int(spec.get("heads", 0)) < 3:
+        raise SystemExit("three-head checkpoint required")
+    legacy_gmin = 1e-4 * float(args.gamma_max)
+    stored = (blob.get("conditioning") or {}).get("gmin")
+    gmin = float(stored) if stored is not None else legacy_gmin
     config = {
         "schema_version": 1,
         "implementation_id": "audited_v1_reference_eigh",
@@ -193,17 +205,15 @@ def main():
         "reference_sha256": sha256_file(REF),
         "inception_sha256": sha256_file(INCEPT),
     }
+    if abs(gmin - legacy_gmin) > 1e-12 * max(1.0, abs(legacy_gmin)):
+        config["gmin"] = gmin
+        config["gmin_source"] = "checkpoint"
     run_id = config_hash(config)
     dest = Path(args.output) / checkpoint_sha[:12] / f"T{args.steps}" / run_id[:12]
     if (dest / "completed.json").is_file():
         print(f"skip {dest}")
         return
     device = torch.device("cuda")
-    blob = torch.load(ckpt, map_location="cpu", weights_only=False)
-    spec = blob["spec"]
-    if int(spec.get("heads", 0)) < 3:
-        raise SystemExit("three-head checkpoint required")
-    gmin = 1e-4 * float(args.gamma_max)
     model = CifarPoissonNet(int(spec["heads"]), gmin, int(spec.get("size", 32))).to(device)
     model.load_state_dict(blob["ema"])
     model.eval()

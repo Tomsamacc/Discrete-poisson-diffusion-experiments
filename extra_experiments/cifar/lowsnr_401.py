@@ -1,11 +1,13 @@
 """Section 5.4 / Appendix I denoise at natural-log SNR 4.01.
 
-One Poisson draw at gamma = exp(4.01), then one denoiser call. A second
-record continues from the quadratic grid point at or above that exposure
-to gamma_max. This does not overwrite psnr_snr1.json.
+One Poisson draw at gamma = exp(4.01) is scored by one denoiser call and
+then bridged, with that same count, onto the first quadratic-grid point at
+or above that exposure. The walk does not draw a new observation from the
+clean image. This does not overwrite psnr_snr1.json.
 """
 
 import argparse
+import hashlib
 import json
 import math
 import sys
@@ -37,26 +39,33 @@ def psnr_from_sse(sse, seen):
 
 
 @torch.no_grad()
-def evaluate(model, spec, x, gamma_max, device):
-    gmin = 1e-4 * float(gamma_max)
+def evaluate(model, spec, x, gamma_max, device, gmin):
     gamma0 = math.exp(LOG_SNR)
     gammas = snr_grid(100, gamma_max, 2.0, 1e-4, device)
-    start = int((gammas >= gamma0).nonzero()[0])
+    hits = (gammas >= gamma0).nonzero()
+    if hits.numel() == 0:
+        raise ValueError("gamma_max is below the denoise exposure exp(4.01)")
+    start = int(hits[0])
     kern = _kernels()
     one_sse = 0.0
     walk_sse = 0.0
     seen = 0
     forwards_one = 0
     forwards_walk = 0
+    observation = hashlib.sha256()
     for i in range(0, int(x.shape[0]), 16):
         batch = x[i : i + 16].to(device)
         g0 = torch.full((batch.shape[0],), gamma0, device=device)
         z = torch.poisson(g0.view(-1, 1, 1, 1) * batch.clamp_min(0))
+        observation.update(z.detach().cpu().contiguous().numpy().tobytes())
         one = final_image(model, z, g0, spec, gmin).clamp(0, 1)
         forwards_one += int(batch.shape[0])
         one_sse += float(((one - batch) ** 2).sum())
-        g_start = gammas[start].expand(batch.shape[0])
-        z = torch.poisson(g_start.view(-1, 1, 1, 1) * batch.clamp_min(0))
+        bridge = float(gammas[start]) - gamma0
+        if bridge > 0:
+            moms = predict_moments(model, z, g0, spec, gmin)
+            forwards_walk += int(batch.shape[0])
+            z = kern.step_from_moments(z.reshape(-1, 1), bridge, "poisson", moms).reshape(batch.shape)
         for k in range(start, 100):
             h = float((gammas[k + 1] - gammas[k]).item())
             g = gammas[k].expand(batch.shape[0])
@@ -79,14 +88,19 @@ def evaluate(model, spec, x, gamma_max, device):
         "one_step_forwards_per_image": 1,
         "walk_psnr": walk_psnr,
         "walk_rmse": walk_rmse,
+        "walk_initial_gamma": gamma0,
         "walk_grid_start_gamma": float(gammas[start]),
+        "bridge_gap": float(gammas[start]) - gamma0,
+        "paired_observation": True,
+        "observation_sha256": observation.hexdigest(),
         "walk_steps_after_start": int(100 - start),
         "walk_forward_calls": int(forwards_walk),
         "one_step_forward_calls": int(forwards_one),
         "n": int(x.shape[0]),
         "gamma_max": float(gamma_max),
         "decoder": "final_image clamp to [0,1]",
-        "noise": "Poisson(gamma * x) with x in [0,1]",
+        "noise": "one Poisson(gamma * x) shared by the one-step score and the walk",
+        "gmin": float(gmin),
     }
 
 
@@ -103,12 +117,14 @@ def main():
     ckpt = Path(args.checkpoint)
     blob = torch.load(ckpt, map_location="cpu", weights_only=False)
     spec = blob["spec"]
-    model = CifarPoissonNet(int(spec["heads"]), 1e-4 * float(args.gamma_max), int(spec.get("size", 32))).to(device)
+    stored = blob.get("conditioning") or {}
+    gmin = float(stored["gmin"]) if stored.get("gmin") is not None else 1e-4 * float(args.gamma_max)
+    model = CifarPoissonNet(int(spec["heads"]), gmin, int(spec.get("size", 32))).to(device)
     weights = blob.get("ema") or blob.get("model")
     model.load_state_dict(weights)
     model.eval()
     _xtr, xva = load_split(args.data)
-    metrics = evaluate(model, spec, xva, args.gamma_max, device)
+    metrics = evaluate(model, spec, xva, args.gamma_max, device, gmin)
     metrics.update({
         "checkpoint": str(ckpt),
         "weights": "ema" if blob.get("ema") is not None else "model",

@@ -1,6 +1,7 @@
 """Same-checkpoint kernel evaluation. Finished files are skipped."""
 
 import json
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -14,20 +15,45 @@ from mpdm_kernel.sample import rollout
 from mpdm_kernel.spec import DENOISE_A, KERNELS, RUN
 
 
-def _current_eval(marker):
+def _file_sha256(path):
+    import hashlib
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _current_eval(marker, identity):
     if not marker.is_file():
         return False
-    record = json.loads(marker.read_text())
-    if record.get("implementation_id") != "audit_fix_v3":
+    try:
+        record = json.loads(marker.read_text())
+    except json.JSONDecodeError:
         return False
-    return all((marker.parent / f"{name}.json").is_file() for name in ("state", "last", "terminal"))
+    if record.get("implementation_id") != identity["implementation_id"]:
+        return False
+    if record.get("checkpoint_sha256") != identity["checkpoint_sha256"]:
+        return False
+    if record.get("manifest_sha256") != identity.get("manifest_sha256"):
+        return False
+    if not record.get("qualifies_for_main_result") and record.get("status") != "failed_sampling":
+        return False
+    for name in ("state", "last", "terminal"):
+        path = marker.parent / f"{name}.json"
+        if not path.is_file() or path.stat().st_size < 20:
+            return False
+        payload = json.loads(path.read_text())
+        if payload.get("checkpoint_sha256") != identity["checkpoint_sha256"]:
+            return False
+    return True
 
 
 def _keep_previous_marker(marker):
     if not marker.is_file():
         return
     record = json.loads(marker.read_text())
-    if record.get("implementation_id") == "audit_fix_v3":
+    if record.get("implementation_id") == "audit_fix_v4":
         return
     legacy = marker.parent.with_name(marker.parent.name + "_legacy_" + str(record.get("implementation_id", "unknown")))
     if not legacy.exists():
@@ -56,9 +82,16 @@ def evaluate_toy(adapter, device, clock):
     root = RUN / "toy" / adapter
     reference, _component = sample_mixture(np.random.default_rng(1234), 2048)
     finite = np.random.default_rng(1235).poisson(100.0 * reference) / 100.0
+    missing = []
     for seed in (0, 1, 2):
         checkpoint = root / f"s{seed}" / "checkpoint_m3.pt"
         if not checkpoint.is_file():
+            missing.append(int(seed))
+            write_json(root / f"s{seed}" / "eval_status.json", {
+                "status": "blocked",
+                "reason": "missing_checkpoint_m3",
+                "qualifies_for_main_result": False,
+            })
             continue
         model = ToyMoments().to(device)
         model.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=False)["state_dict"])
@@ -66,10 +99,13 @@ def evaluate_toy(adapter, device, clock):
         for steps in (16, 32, 64, 128, 256, 512):
             for kind in KERNELS:
                 if clock.stop_now():
-                    return
-                destination = root / f"s{seed}" / "eval" / f"N{steps}" / f"{kind}.json"
+                    write_json(root / "eval_status.json", {"status": "deferred_walltime", "qualifies_for_main_result": False})
+                    return "deferred_walltime"
+                destination = root / f"s{seed}" / "eval_audit_fix_v4" / f"N{steps}" / f"{kind}.json"
                 if destination.is_file():
-                    continue
+                    previous = json.loads(destination.read_text())
+                    if previous.get("implementation_id") == "audit_fix_v4" and previous.get("checkpoint_sha256") == _file_sha256(checkpoint):
+                        continue
                 generator = torch.Generator(device=device)
                 generator.manual_seed(10000 + int(steps) + 100 * int(seed) + {"poisson": 1, "nb": 2, "twopois": 3}[kind])
                 readouts, failed, summary = rollout(
@@ -77,46 +113,85 @@ def evaluate_toy(adapter, device, clock):
                 )
                 terminal = readouts["terminal"].detach().cpu().numpy()
                 state = readouts["state"].detach().cpu().numpy()
-                write_json(destination, {
-                    "w2_terminal_vs_prior": wasserstein2(terminal, reference, np.random.default_rng(4), 512),
-                    "w2_state_vs_prior": wasserstein2(state, reference, np.random.default_rng(5), 512),
-                    "w2_state_vs_finite_exposure": wasserstein2(state, finite, np.random.default_rng(6), 512),
-                    "failure_fraction": float(failed.mean()),
+                failed_mask = np.asarray(failed, dtype=bool).reshape(-1)
+                finite_rows = np.isfinite(terminal).reshape(terminal.shape[0], -1).all(1) & np.isfinite(state).reshape(state.shape[0], -1).all(1)
+                union = failed_mask[: finite_rows.size] | ~finite_rows
+                qualifies = bool(union.sum() == 0)
+                payload = {
+                    "implementation_id": "audit_fix_v4",
+                    "checkpoint_sha256": _file_sha256(checkpoint),
+                    "requested_n": 2048,
+                    "failure_count": int(union.sum()),
+                    "failure_fraction": float(union.mean()) if union.size else 1.0,
+                    "qualifies_for_main_result": qualifies,
                     "rollout": _summary_numbers(summary),
-                    "n": 2048,
-                })
+                    "w2_terminal_vs_prior": None,
+                    "w2_state_vs_prior": None,
+                    "w2_state_vs_finite_exposure": None,
+                }
+                if qualifies:
+                    payload["w2_terminal_vs_prior"] = wasserstein2(terminal, reference, np.random.default_rng(4), 512)
+                    payload["w2_state_vs_prior"] = wasserstein2(state, reference, np.random.default_rng(5), 512)
+                    payload["w2_state_vs_finite_exposure"] = wasserstein2(state, finite, np.random.default_rng(6), 512)
+                write_json(destination, payload)
                 print({"eval_toy": adapter, "seed": seed, "N": steps, "kernel": kind}, flush=True)
+    if missing:
+        write_json(root / "eval_status.json", {
+            "status": "blocked",
+            "missing_seeds": missing,
+            "reason": "missing_checkpoint_m3",
+            "qualifies_for_main_result": False,
+        })
+        return "blocked"
+    write_json(root / "eval_status.json", {"status": "completed", "qualifies_for_main_result": True})
+    return "completed"
 
 
-def evaluate_image(adapter, seed, device, clock, steps=(128,)):
+def evaluate_image(adapter, seed, device, clock, steps=(128,), root=None, checkpoint_path=None, eval_dirname="eval"):
     from mpdm_kernel.models import ImageMoments
     from mpdm_kernel.prepare_brainweb import DATA, load_split
 
     if not (DATA / "manifest.json").is_file():
         print({"eval_image": "missing_manifest"}, flush=True)
-        return
-    root = DATA.parents[0] / adapter / f"s{seed}"
-    checkpoint = root / "checkpoint_m3.pt"
+        return "blocked"
+    root = DATA.parents[0] / adapter / f"s{seed}" if root is None else Path(root)
+    checkpoint = root / "checkpoint_m3.pt" if checkpoint_path is None else Path(checkpoint_path)
     if not checkpoint.is_file():
-        return
+        write_json(root / eval_dirname / "blocked.json", {
+            "status": "blocked",
+            "reason": "missing_checkpoint",
+            "checkpoint": str(checkpoint),
+            "qualifies_for_main_result": False,
+        })
+        return "blocked"
     data = load_split(DATA)
     model = ImageMoments(float(data.manifest["train_mean"]), use_checkpoint=True).to(device)
     model.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=False)["state_dict"])
     model.eval()
+    identity = {
+        "implementation_id": "audit_fix_v4",
+        "checkpoint_sha256": _file_sha256(checkpoint),
+        "manifest_sha256": _file_sha256(DATA / "manifest.json"),
+    }
     observations = data.observations
+    truth = np.array(data.test)
     for exposure in DENOISE_A:
         observed = observations[f"test_a{int(exposure)}"]
-        truth = np.array(data.test)
+        baseline_path = root / eval_dirname / f"a{int(exposure)}" / "posterior_mean.json"
+        if not baseline_path.is_file():
+            write_json(baseline_path, _direct_posterior_mean(model, observed, truth, float(exposure), adapter, device))
+    for exposure in DENOISE_A:
+        observed = observations[f"test_a{int(exposure)}"]
         for number in steps:
             for kind in KERNELS:
                 if clock.stop_now():
-                    return
+                    return "deferred_walltime"
                 for readout in ("state", "last", "terminal"):
-                    destination = root / "eval" / f"a{int(exposure)}" / f"N{number}" / kind / f"{readout}.json"
+                    destination = root / eval_dirname / f"a{int(exposure)}" / f"N{number}" / kind / f"{readout}.json"
                     if destination.is_file():
                         continue
-                destination_marker = root / "eval" / f"a{int(exposure)}" / f"N{number}" / kind / "completed.json"
-                if _current_eval(destination_marker):
+                destination_marker = root / eval_dirname / f"a{int(exposure)}" / f"N{number}" / kind / "completed.json"
+                if _current_eval(destination_marker, identity):
                     continue
                 _keep_previous_marker(destination_marker)
                 collected = {name: [] for name in ("state", "last", "terminal")}
@@ -145,29 +220,54 @@ def evaluate_image(adapter, seed, device, clock, steps=(128,)):
                             collected[name].append(readouts[name].detach().cpu().numpy())
                 aggregate = _aggregate_rollouts(summaries)
                 transition = np.concatenate(failed_rows) if failed_rows else np.zeros(0, dtype=bool)
+                bundle = np.zeros(transition.shape, dtype=bool)
                 readout_ok = True
-                union_count = int(transition.sum())
                 for name, pieces in collected.items():
                     estimate = np.concatenate(pieces, axis=0)
                     finite = np.isfinite(estimate).reshape(estimate.shape[0], -1).all(axis=1)
-                    union = np.logical_or(transition[: finite.size], ~finite)
+                    if finite.shape != transition.shape:
+                        raise RuntimeError(f"readout {name} has {finite.size} rows and the transition mask has {transition.size}")
+                    union = np.logical_or(transition, ~finite)
+                    bundle = np.logical_or(bundle, union)
                     metrics = clipped_image_metrics(estimate, np.repeat(truth, observed.shape[1], axis=0))
                     metrics["readout_failure_count"] = int((~finite).sum())
                     metrics["transition_failure_count"] = int(transition.sum())
                     metrics["failure_count"] = int(union.sum())
                     metrics["requested_n"] = int(finite.size)
                     metrics["qualifies_for_main_result"] = bool(union.sum() == 0)
+                    metrics["checkpoint_sha256"] = identity["checkpoint_sha256"]
                     metrics["rollout"] = aggregate
-                    union_count = int(union.sum())
                     readout_ok = readout_ok and bool(metrics["qualifies_for_main_result"])
-                    write_json(root / "eval" / f"a{int(exposure)}" / f"N{number}" / kind / f"{name}.json", metrics)
-                qualifies = readout_ok and union_count == 0
+                    write_json(root / eval_dirname / f"a{int(exposure)}" / f"N{number}" / kind / f"{name}.json", metrics)
+                qualifies = readout_ok and int(bundle.sum()) == 0
                 write_json(destination_marker, {
                     "status": "completed" if qualifies else "failed_sampling",
                     "qualifies_for_main_result": qualifies,
-                    "failure_count": union_count,
+                    "failure_count": int(bundle.sum()),
                     "transition_failure_count": int(transition.sum()),
                     "n": int(observed.shape[0] * observed.shape[1]),
-                    "implementation_id": "audit_fix_v3",
+                    **identity,
                 })
                 print({"eval_image": adapter, "seed": seed, "a": exposure, "N": number, "kernel": kind}, flush=True)
+    return "completed"
+
+
+def _direct_posterior_mean(model, observed, truth, exposure, adapter, device):
+    """One denoiser call on each stored observation. This is not a rollout sample."""
+    estimates = []
+    with torch.no_grad():
+        for image_index in range(observed.shape[0]):
+            for copy_index in range(observed.shape[1]):
+                observation = torch.as_tensor(observed[image_index, copy_index], dtype=torch.float32, device=device).view(1, 1, 256, 256)
+                gamma = torch.full((1,), float(exposure), device=device)
+                mapped = model.moments(observation, gamma, adapter)
+                estimates.append(mapped["m1"].detach().cpu().numpy())
+    estimate = np.concatenate(estimates, axis=0)
+    metrics = clipped_image_metrics(estimate, np.repeat(truth, observed.shape[1], axis=0))
+    metrics.update({
+        "baseline": "direct_posterior_mean",
+        "exposure": float(exposure),
+        "same_observation_as_rollout": True,
+        "population": "full_requested_observation_set",
+    })
+    return metrics

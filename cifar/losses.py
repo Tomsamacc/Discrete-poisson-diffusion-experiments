@@ -1,3 +1,4 @@
+import math
 import sys
 from pathlib import Path
 
@@ -9,7 +10,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from loss.loss import full_bregman, quad_reverse_h, raw_multi_bregman, raw_multi_weights, raw_ratio_targets
+from loss.loss import full_bregman, quad_reverse_h, raw_multi_bregman, raw_multi_weights, raw_ratio_targets, two_point_atoms
 
 
 def _unit(raw, link):
@@ -108,62 +109,101 @@ def _pack(pred):
     return pred.permute(0, 2, 3, 4, 1).reshape(-1, pred.shape[1]).double()
 
 
-def _log_pois(k, rate):
-    kk = k.view(1, -1)
-    rr = rate.reshape(-1, 1).clamp_min(0)
-    logp = kk * rr.clamp_min(1e-12).log() - rr - torch.lgamma(kk + 1.0)
-    return torch.where(rr <= 0, torch.where(kk == 0, torch.zeros_like(logp), torch.full_like(logp, -1e6)), logp)
+def _poisson_log_pmf(k, rate):
+    logp = torch.xlogy(k, rate) - rate - torch.lgamma(k + 1.0)
+    return torch.where(
+        rate == 0,
+        torch.where(k == 0, torch.zeros_like(logp), torch.full_like(logp, float("-inf"))),
+        logp,
+    )
+
+
+def _rising_log(k_int, shape):
+    if k_int <= 0:
+        return torch.zeros_like(shape)
+    acc = float(k_int) * torch.log(shape)
+    for step in range(1, int(k_int)):
+        acc = acc + torch.log1p(float(step) / shape)
+    return acc
+
+
+def _nb_log_pmf(k_int, h, m1, m2):
+    variance = m2 - m1.square()
+    eps = 256.0 * torch.finfo(torch.float64).eps
+    scale = torch.maximum(m2.abs(), m1.square()).clamp_min(1.0)
+    thin = (m1 <= 0) | ~torch.isfinite(variance) | (variance <= eps * scale)
+    shape = m1.square() / variance.clamp_min(eps)
+    rate = shape / m1.clamp_min(eps)
+    log_success = -torch.log1p(h / rate)
+    log_jump = torch.log(h.clamp_min(torch.finfo(torch.float64).tiny)) - torch.log(rate) + log_success
+    k = torch.full_like(m1, float(k_int))
+    got = _rising_log(k_int, shape) - torch.lgamma(k + 1.0) + shape * log_success
+    if k_int > 0:
+        got = got + float(k_int) * log_jump
+    return torch.where(thin, _poisson_log_pmf(k, h * m1.clamp_min(0)), got)
+
+
+def _twopois_log_pmf(k_int, h, info, m1):
+    k = torch.full_like(m1, float(k_int))
+    log_point = _poisson_log_pmf(k, h * m1.clamp_min(0))
+    log1 = _poisson_log_pmf(k, (h * info["x1"]).clamp_min(0))
+    log2 = _poisson_log_pmf(k, (h * info["x2"]).clamp_min(0))
+    log_mix = torch.logsumexp(
+        torch.stack(
+            (
+                torch.log(info["w"].clamp_min(1e-300)) + log1,
+                torch.log((1.0 - info["w"]).clamp_min(1e-300)) + log2,
+            ),
+            dim=0,
+        ),
+        dim=0,
+    )
+    return torch.where(info["fallback"], log_point, log_mix)
 
 
 def _kernel_nll(m1, m2, m3, x, h, kind):
-    ks = torch.arange(0, 13, device=x.device, dtype=torch.float64)
-    rate = (h.reshape(-1) * x.reshape(-1)).clamp_min(0)
-    log_p = _log_pois(ks, rate)
-    log_p = log_p - torch.logsumexp(log_p, dim=1, keepdim=True)
-    mu = (h.reshape(-1) * m1.reshape(-1)).clamp_min(0)
-    v = (m2.reshape(-1) - m1.reshape(-1).square()).clamp_min(0)
-    var = mu + h.reshape(-1).square() * v
-    pois = var <= mu + 1e-8
-    p = (mu / var.clamp_min(1e-8)).clamp(1e-4, 1.0 - 1e-4)
-    n = (mu.square() / (var - mu).clamp_min(1e-8)).clamp(1e-4, 1e6)
-    kk = ks.view(1, -1)
-    log_nb = (
-        torch.lgamma(kk + n.view(-1, 1))
-        - torch.lgamma(n.view(-1, 1))
-        - torch.lgamma(kk + 1.0)
-        + n.view(-1, 1) * p.view(-1, 1).log()
-        + kk * (1.0 - p).view(-1, 1).log()
-    )
-    log_po = _log_pois(ks, mu)
-    if kind == "nb":
-        log_q = torch.where(pois.view(-1, 1), log_po, log_nb)
-    elif kind == "twopois":
-        sigma = v.sqrt()
-        c3 = m3.reshape(-1) - 3.0 * m1.reshape(-1) * m2.reshape(-1) + 2.0 * m1.reshape(-1).pow(3)
-        g = c3 / sigma.pow(3).clamp_min(1e-12)
-        w = (0.5 * (1.0 + g / (g.square() + 4.0).sqrt())).clamp(1e-4, 1.0 - 1e-4)
-        x1 = m1.reshape(-1) - sigma * ((1.0 - w) / w).sqrt()
-        x2 = m1.reshape(-1) + sigma * (w / (1.0 - w)).sqrt()
-        bad = pois | (x1 < 0) | (x2 < 0)
-        log_mix = torch.logsumexp(
-            torch.stack(
-                [
-                    w.view(-1, 1).log() + _log_pois(ks, (h.reshape(-1) * x1.clamp_min(0))),
-                    (1.0 - w).view(-1, 1).log() + _log_pois(ks, (h.reshape(-1) * x2.clamp_min(0))),
-                ],
-                dim=0,
-            ),
-            dim=0,
-        )
-        log_q = torch.where(bad.view(-1, 1), log_po, log_mix)
-    else:
-        raise ValueError(kind)
-    return -(log_p.exp() * log_q).sum(1)
+    """Cross-entropy against the sampler kernel on an adaptive Poisson support.
+
+    Target probabilities are the untruncated Poisson(h x) masses. The support
+    grows with the largest rate and the leftover tail is recorded on
+    last_tail_max; it is not renormalized into 0..12. NB and two-Poisson
+    probabilities use the same atoms and fallback as two_point_atoms / the
+    negative-binomial sampler, with no p/n or weight clamp.
+    """
+    m1 = m1.reshape(-1).double()
+    m2 = m2.reshape(-1).double()
+    m3 = m3.reshape(-1).double()
+    x = x.reshape(-1).double()
+    h = h.reshape(-1).double()
+    if h.numel() == 1 and m1.numel() != 1:
+        h = h.expand(m1.numel())
+    rate = (h * x).clamp_min(0)
+    rate_max = float(rate.detach().max()) if rate.numel() else 0.0
+    kmax = int(min(512, max(12, math.ceil(rate_max + 10.0 * math.sqrt(rate_max) + 20.0))))
+    info = two_point_atoms(m1, m2, m3) if kind == "twopois" else None
+    ce = torch.zeros_like(m1)
+    mass = torch.zeros_like(m1)
+    for k_int in range(kmax + 1):
+        k = torch.full_like(m1, float(k_int))
+        target = _poisson_log_pmf(k, rate).exp()
+        if kind == "nb":
+            log_q = _nb_log_pmf(k_int, h, m1, m2)
+        elif kind == "twopois":
+            log_q = _twopois_log_pmf(k_int, h, info, m1)
+        else:
+            raise ValueError(kind)
+        ce = ce + target * (-log_q)
+        mass = mass + target
+    tail = (1.0 - mass).clamp_min(0)
+    _kernel_nll.last_tail_max = float(tail.detach().max()) if tail.numel() else 0.0
+    _kernel_nll.support_max = kmax
+    return ce
 
 
 def beta_loss(y, m, beta):
     y = y.reshape(-1).double().clamp_min(0)
-    m = m.reshape(-1).double().clamp_min(1e-8)
+    m = m.reshape(-1).double()
+    m = torch.where(m > 0, m, torch.full_like(m, 1e-30))
     b = float(beta)
     if abs(b) < 1e-8:
         return y / m + m.log()

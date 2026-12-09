@@ -21,6 +21,22 @@ def _quantile(x, q):
     return float(np.quantile(x, q))
 
 
+def _counted_quantile(counts, q):
+    """Quantile of a value-to-frequency map. Each observed nonzero counts once."""
+    if not counts:
+        return None
+    total = sum(int(count) for count in counts.values())
+    if total <= 0:
+        return None
+    target = float(q) * float(total)
+    seen = 0
+    for value, count in sorted(counts.items()):
+        seen += int(count)
+        if seen >= target:
+            return float(value)
+    return float(max(counts))
+
+
 def _accumulate_train(dset):
     n, g = dset.shape
     sum1 = np.zeros(g, dtype=np.float64)
@@ -30,33 +46,32 @@ def _accumulate_train(dset):
     train_min = np.inf
     train_max = -np.inf
     gap = 0.0
-    nz_sample = []
-    rng = np.random.default_rng(0)
+    nonzero_counts = {}
     seen = 0
     for start in range(0, n, CHUNK):
         stop = min(n, start + CHUNK)
-        block = np.asarray(dset[start:stop], dtype=np.float32)
+        raw = np.asarray(dset[start:stop])
+        if np.issubdtype(raw.dtype, np.floating):
+            gap = max(gap, float(np.max(np.abs(raw - np.rint(raw)))))
+        block = np.asarray(raw, dtype=np.float64)
         train_min = min(train_min, float(block.min()))
         train_max = max(train_max, float(block.max()))
-        gap = max(gap, float(np.max(np.abs(block - np.rint(block)))))
         sum1 += block.sum(0, dtype=np.float64)
-        sum2 += np.square(block, dtype=np.float64).sum(0)
+        sum2 += np.square(block).sum(0)
         zero += (block == 0).sum(0)
         lib[start:stop] = block.sum(1)
-        flat = block.reshape(-1)
-        pos = flat[flat > 0]
-        if pos.size:
-            take = min(pos.size, 200000)
-            if pos.size > take:
-                pos = pos[rng.choice(pos.size, size=take, replace=False)]
-            nz_sample.append(pos.astype(np.float32, copy=False))
+        positive = block[block > 0]
+        if positive.size:
+            values, counts = np.unique(positive, return_counts=True)
+            for value, count in zip(values.tolist(), counts.tolist()):
+                nonzero_counts[value] = nonzero_counts.get(value, 0) + int(count)
         seen = stop
         if start % (CHUNK * 8) == 0:
             print(json.dumps({"train_rows": int(seen), "of": int(n)}), flush=True)
     mean = sum1 / float(n)
     var = np.maximum(sum2 / float(n) - np.square(mean), 0.0)
     zero_frac = zero / float(n)
-    nz = np.concatenate(nz_sample) if nz_sample else np.zeros(0, dtype=np.float32)
+    nz = nonzero_counts
     return {
         "n": n,
         "g": g,
@@ -97,7 +112,7 @@ def main():
         mean = stats["mean"]
         var = stats["var"]
         nz = stats["nz_sample"]
-        s = float(np.quantile(nz, 0.99)) if nz.size else 1.0
+        s = _counted_quantile(nz, 0.99) or 1.0
         report = {
             "source": str(DATA),
             "n_genes_file": int(stats["g"]),
@@ -123,11 +138,11 @@ def main():
         report["gene_mean_q50"] = _quantile(mean, 0.5)
         report["gene_var_over_mean_q50"] = _quantile(var / np.maximum(mean, 1e-8), 0.5)
         report["s_q99"] = s
-        report["s_q95"] = float(np.quantile(nz, 0.95)) if nz.size else None
-        report["s_q999"] = float(np.quantile(nz, 0.999)) if nz.size else None
-        report["nonzero_count_q50"] = _quantile(nz, 0.5) if nz.size else None
-        y_nz = nz / s if nz.size else np.zeros(0, dtype=np.float32)
-        report["nonzero_Y_q50"] = _quantile(y_nz, 0.5) if y_nz.size else None
+        report["s_q95"] = _counted_quantile(nz, 0.95)
+        report["s_q999"] = _counted_quantile(nz, 0.999)
+        report["nonzero_count_q50"] = _counted_quantile(nz, 0.5)
+        report["nonzero_Y_q50"] = None if not s else _counted_quantile(nz, 0.5) / s
+        report["scale_method"] = "exact nonzero frequency quantile"
         med = report["nonzero_Y_q50"]
         report["lambda_max_for_median_count_10"] = None if not med else float(10.0 / med)
         cv = np.sqrt(var + 1e-12) / (mean + 1e-8)

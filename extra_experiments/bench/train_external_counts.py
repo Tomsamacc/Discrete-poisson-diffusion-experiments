@@ -52,15 +52,28 @@ def build_net(dataset, dim, device):
     return net, "chunked_adaln_d256_depth8", "poisson", 1.0
 
 
-def sample_euler_batched(net, n, steps, c_max, dim, device, seed):
+def sample_euler_batched(net, n, steps, c_max, dim, device, seed, source_mode="poisson", lam0=1.0):
+    """Draw the same source family recorded in training.
+
+    scRNA checkpoints use Poisson(lam0), default lam0=1. Uniform is only used
+    when the checkpoint itself was trained with source_mode uniform. c_max is
+    the training support for that uniform source; it does not change Poisson.
+    """
     from count_fm.sampling import sample_euler
 
     seed_all(seed)
     pieces = []
     left = int(n)
+    mode = str(source_mode)
+    rate = 1.0 if lam0 is None else float(lam0)
     while left > 0:
         b = min(16, left)
-        source = torch.randint(0, int(c_max) + 1, (b, int(dim)), device=device).float()
+        if mode in {"poisson", "poisson_1"}:
+            source = torch.poisson(torch.full((b, int(dim)), rate, device=device))
+        elif mode == "uniform":
+            source = torch.randint(0, int(c_max) + 1, (b, int(dim)), device=device).float()
+        else:
+            raise ValueError(mode)
         generated, _traj = sample_euler(
             net, n_step=int(steps), x0=source, device=device, separate_heads=False
         )
@@ -79,7 +92,8 @@ def train_seed(dataset, seed, steps, device):
     x_train = as_dense(train)
     x_test = as_dense(test)
     dim = int(x_train.shape[1])
-    c_max = int(max(x_train.max(), x_test.max()) + 2)
+    c_max = int(np.max(x_train) + 2)
+    test_c_max = int(np.max(x_test) + 2)
     batch = 64 if dataset == "20newsgroups" else 32
     ckpt = dest / "checkpoint.pt"
     if ckpt.is_file():
@@ -123,13 +137,20 @@ def train_seed(dataset, seed, steps, device):
             "optimizer_steps": actual,
             "parameters": int(sum(p.numel() for p in net.parameters())),
             "c_max": c_max,
+            "c_max_source": "train_max_plus_2",
+            "test_c_max": test_c_max,
+            "lam0": lam0,
         }
         dest.mkdir(parents=True, exist_ok=True)
         torch.save(record, ckpt)
     metrics = {}
     for nfe in (64, 256):
         print(f"sample {dataset} seed={seed} NFE={nfe}", flush=True)
-        generated = sample_euler_batched(net, 256, nfe, c_max, dim, device, 10000 + seed)
+        source_mode = record.get("x0_mode") or x0_mode
+        source_lam = record.get("lam0", lam0)
+        generated = sample_euler_batched(
+            net, 256, nfe, c_max, dim, device, 10000 + seed, source_mode=source_mode, lam0=source_lam
+        )
         reference = x_test[np.random.default_rng(seed).choice(x_test.shape[0], size=256, replace=False)]
         metrics[f"B{nfe}"] = evaluate(generated, reference)
     atomic_json(
@@ -140,7 +161,12 @@ def train_seed(dataset, seed, steps, device):
                 "dataset": dataset,
                 "seed": int(seed),
                 "backbone": record.get("backbone"),
-                "x0_mode": record.get("x0_mode"),
+                "x0_mode": record.get("x0_mode") or x0_mode,
+                "sample_source_mode": record.get("x0_mode") or x0_mode,
+                "lam0": record.get("lam0", lam0),
+                "c_max": c_max,
+                "c_max_source": "train_max_plus_2",
+                "test_c_max": test_c_max,
                 "ot_cost": "none",
                 "parameters": record.get("parameters"),
                 "optimizer_steps": record.get("optimizer_steps"),

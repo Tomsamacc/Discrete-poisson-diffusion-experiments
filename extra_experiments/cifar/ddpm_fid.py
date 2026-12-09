@@ -35,10 +35,7 @@ def generate(model, lbd, steps, power, t_eps, n, device, batch):
             x0 = model.forward_x0(z, snr[k].expand(b))
             sx, sz, sigma = transition(snr[k], snr[k + 1])
             mean = sx * x0 + sz * z
-            if k + 1 == int(steps):
-                z = mean
-            else:
-                z = mean + sigma * torch.randn_like(z)
+            z = mean + sigma * torch.randn_like(z)
         outs.append(z.detach().cpu())
         made += b
     return torch.cat(outs, 0), snr
@@ -80,6 +77,8 @@ def main():
     model.eval()
     set_seed(0)
     raw, snr = generate(model, lbd, steps, power, t_eps, n, device, 64)
+    if not torch.isfinite(raw).all():
+        raise RuntimeError("nonfinite ddpm terminal")
     u8 = (clip_image(raw) * 255.0).round().to(torch.uint8)
     u8_np = u8.numpy()
     np.save(dest / "grid64_ddpm.npy", u8_np[:64])
@@ -99,7 +98,9 @@ def main():
     payload = {
         "dataset": dataset,
         "family": "ddpm",
-        "protocol": "ancestral from N(0,1) on the training SNR grid",
+        "protocol_id": "finite_snr_terminal_noise",
+        "protocol": "custom finite-SNR Gaussian baseline; transition noise is kept on every step, including the last. This is not an external-paper DDPM.",
+        "terminal_noise": "kept",
         "gamma_max": lbd,
         "p": power,
         "T": steps,

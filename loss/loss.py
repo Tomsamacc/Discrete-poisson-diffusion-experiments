@@ -125,6 +125,65 @@ def full_bregman(y, mu):
     return ylogy - torch.special.xlogy(y, mu) - y + mu
 
 
+def two_point_atoms(m1, m2, m3):
+    """Match three moments with a two-point law, without clamping the weight.
+
+    The cubic equation is solved in units of max(|m1|, sqrt(|m2|)), then the
+    atoms are scaled back. A nonpositive mean, a variance inside the float64
+    noise of that unit, a negative atom, or a nonfinite weight falls back to a
+    point mass at m1. implementation_id is cifar_twopois_unit_v1.
+    """
+    shape = m1.shape
+    a = m1.reshape(-1).to(dtype=torch.float64)
+    b = m2.reshape(-1).to(dtype=torch.float64)
+    c = m3.reshape(-1).to(dtype=torch.float64)
+    intensity = torch.maximum(a.abs(), b.abs().clamp_min(0).sqrt())
+    unit = torch.where(intensity > 0, intensity, torch.ones_like(intensity))
+    n1 = a / unit
+    n2 = b / unit.square()
+    n3 = c / unit.pow(3)
+    v_raw = n2 - n1.square()
+    eps = 256.0 * torch.finfo(torch.float64).eps
+    moment_scale = torch.maximum(n2.abs(), n1.clamp_min(0).square())
+    finite = torch.isfinite(a) & torch.isfinite(b) & torch.isfinite(c)
+    thin = (~finite) | (n1 <= 0) | (v_raw <= eps * moment_scale)
+    sigma = v_raw.clamp_min(0).sqrt()
+    safe_sigma = torch.where(sigma > 0, sigma, torch.ones_like(sigma))
+    skew = n3 - 3.0 * n1 * n2 + 2.0 * n1.pow(3)
+    g = skew / safe_sigma.pow(3)
+    w = 0.5 * (1.0 + g / (g.square() + 4.0).sqrt())
+    w = torch.where(torch.isfinite(w), w, torch.full_like(w, 0.5))
+    left = ((1.0 - w).clamp_min(0) / w.clamp_min(1e-300)).sqrt()
+    right = (w.clamp_min(0) / (1.0 - w).clamp_min(1e-300)).sqrt()
+    x1 = (n1 - sigma * left) * unit
+    x2 = (n1 + sigma * right) * unit
+    negative = (x1 < -1e-10) | (x2 < -1e-10)
+    bad_atom = (~thin) & (negative | ~torch.isfinite(x1) | ~torch.isfinite(x2) | ~torch.isfinite(g))
+    extreme = (~thin) & ((w < 0.01) | (w > 0.99))
+    fallback = thin | bad_atom
+    m1_eff = torch.where(fallback, a, w * x1 + (1.0 - w) * x2)
+    m2_eff = torch.where(fallback, a.square(), w * x1.square() + (1.0 - w) * x2.square())
+    m3_eff = torch.where(fallback, a.pow(3), w * x1.pow(3) + (1.0 - w) * x2.pow(3))
+
+    def pack(value):
+        return value.reshape(shape)
+
+    return {
+        "implementation_id": "cifar_twopois_unit_v1",
+        "w": pack(w),
+        "x1": pack(x1),
+        "x2": pack(x2),
+        "thin": pack(thin),
+        "bad_atom": pack(bad_atom),
+        "extreme": pack(extreme),
+        "fallback": pack(fallback),
+        "v_le_0": pack(b - a.square() <= 0),
+        "m1_eff": pack(m1_eff),
+        "m2_eff": pack(m2_eff),
+        "m3_eff": pack(m3_eff),
+    }
+
+
 def beta_div(y, mu, beta):
     y = y.reshape(-1).double().clamp_min(0)
     mu = mu.reshape(-1).double().clamp_min(1e-12)

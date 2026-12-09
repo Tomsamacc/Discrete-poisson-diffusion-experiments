@@ -81,6 +81,8 @@ def sample_law(model, args, kernel, gammas, n, batch, seed, dataset, atoms, log_
     scaled = []
     nfe = 0
     diagnostic_forwards = 0
+    sample_seconds = 0.0
+    diagnostic_seconds = 0.0
     fb = 0
     fb_n = 0
     on = {"h_abs_m": np.zeros(3), "weight": 0.0}
@@ -94,14 +96,18 @@ def sample_law(model, args, kernel, gammas, n, batch, seed, dataset, atoms, log_
             h = float(hs[i].item())
             stats = {} if kernel == "twopois" else None
             order = max(1, int(getattr(args, "k_max", 1)))
+            diag_started = time.perf_counter()
             moms = posterior_moments(model, z, g, args, order=order)
             hat = [m.detach().cpu().numpy().reshape(-1) for m in moms]
             star = oracle_moments(dataset, z.detach().cpu().numpy().reshape(-1), g, atoms, log_w)
+            diagnostic_seconds += time.perf_counter() - diag_started
             diagnostic_forwards += b
             for k in range(min(order, len(hat), len(star))):
                 on["h_abs_m"][k] += float(h) * float(np.sum(np.abs(hat[k] - star[k])))
             on["weight"] += float(h) * b
+            sample_started = time.perf_counter()
             z = reverse_step(model, z, g, h, kernel, args, stats=stats)
+            sample_seconds += time.perf_counter() - sample_started
             nfe += b
             if stats is not None:
                 fb += int(stats.get("fallback", 0))
@@ -114,11 +120,13 @@ def sample_law(model, args, kernel, gammas, n, batch, seed, dataset, atoms, log_
         "counts": np.concatenate(counts),
         "scaled": np.concatenate(scaled),
         "nfe": nfe,
+        "diagnostic_forwards": int(diagnostic_forwards),
+        "sample_seconds": float(sample_seconds),
+        "diagnostic_seconds": float(diagnostic_seconds),
         "runtime_sec": time.perf_counter() - t0,
         "fallback_frac": None if fb_n == 0 else fb / fb_n,
         "on_policy_sum_h_abs": (on["h_abs_m"] / max(int(n), 1)).tolist(),
         "on_policy_sum_h": float(on["weight"]) / max(int(n), 1),
-        "diagnostic_forwards": int(diagnostic_forwards),
         "gamma_last": g_last,
     }
 
@@ -203,15 +211,12 @@ def count_metrics(dataset, counts):
 
 
 def data_metrics(dataset, scaled):
-    scaled = np.asarray(scaled, dtype=np.float64)
+    scaled = np.asarray(scaled, dtype=np.float64).reshape(-1)
     val = np.load(ROOT / "data" / dataset / "val.npy").astype(np.float64).reshape(-1)
-    rng = np.random.default_rng(0)
-    if val.size > scaled.size:
-        val = val[rng.choice(val.size, size=scaled.size, replace=False)]
-    a = np.sort(scaled[np.isfinite(scaled)])
-    b = np.sort(val[np.isfinite(val)])
-    n = min(a.size, b.size)
-    wd = float(np.mean(np.abs(a[:n] - b[:n]))) if n else None
+    if scaled.size == 0 or val.size == 0 or not np.isfinite(scaled).all() or not np.isfinite(val).all():
+        wd = None
+    else:
+        wd = float(stats.wasserstein_distance(scaled, val))
     if dataset == "gamma_ltj":
         edges = np.linspace(0.0, 100.0, 201)
         hist, _ = np.histogram(scaled, bins=edges)
@@ -290,7 +295,7 @@ def main():
                             "nb_variance": "one model forward is counted per reverse step; NB is not charged as two forwards",
                             "twopois": "posterior_moments heads through two_pois_gap",
                             "state_source_on_policy": "approx_onpolicy",
-                            **{k: sampled[k] for k in ("nfe", "runtime_sec", "fallback_frac", "on_policy_sum_h_abs", "on_policy_sum_h", "gamma_last")},
+                            **{k: sampled[k] for k in ("nfe", "diagnostic_forwards", "sample_seconds", "diagnostic_seconds", "runtime_sec", "fallback_frac", "on_policy_sum_h_abs", "on_policy_sum_h", "gamma_last")},
                         }
                         metrics.update(count_metrics(dataset, sampled["counts"]))
                         metrics.update(data_metrics(dataset, sampled["scaled"]))

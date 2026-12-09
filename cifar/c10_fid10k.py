@@ -36,7 +36,8 @@ def main():
     device = torch.device("cuda")
     blob = torch.load(ckpt, map_location="cpu", weights_only=False)
     spec = blob["spec"]
-    gmin = 1e-4 * float(gamma)
+    stored = (blob.get("conditioning") or {}).get("gmin")
+    gmin = float(stored) if stored is not None else 1e-4 * float(gamma)
     model = CifarPoissonNet(int(spec["heads"]), gmin, int(spec.get("size", 32))).to(device)
     model.load_state_dict(blob["ema"])
     model.eval()
@@ -47,9 +48,14 @@ def main():
     dest = run / "sched" / f"p{power}_T{steps}"
     dest.mkdir(parents=True, exist_ok=True)
     out = dest / "fid.json"
-    if out.is_file() and json.loads(out.read_text()).get("fid", {}).get("poisson", {}).get("fid10000"):
-        print(f"skip {dest}", flush=True)
-        return
+    if out.is_file():
+        previous = json.loads(out.read_text()).get("fid") or {}
+        failed = any(
+            isinstance(row, dict) and row.get("qualifies_for_main_result") is False for row in previous.values()
+        )
+        if previous.get("poisson", {}).get("fid10000") and not failed:
+            print(f"skip {dest}", flush=True)
+            return
     scores = {}
     bright = {}
     for kernel in kernels_for(spec["heads"]):
@@ -58,6 +64,18 @@ def main():
             model, spec, 10000, kernel, steps, float(gamma), gmin, device, batch=16, power=float(power)
         )
         raw = xhat.float()
+        failed = ~torch.isfinite(raw)
+        if bool(failed.any()) or float(stats.get("nonfinite_frac") or 0.0) > 0.0:
+            scores[kernel] = {
+                "qualifies_for_main_result": False,
+                "reason": "nonfinite_terminal",
+                "nonfinite_count": int(failed.sum()),
+                "sample": stats,
+            }
+            print(f"{run.name} {kernel} nonfinite terminal; fid not published", flush=True)
+            del xhat, raw
+            torch.cuda.empty_cache()
+            continue
         u8 = (clip_image(raw) * 255.0).round().to(torch.uint8)
         u8_np = u8.cpu().numpy()
         np.save(dest / f"grid64_{kernel}.npy", u8_np[:64])

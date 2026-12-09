@@ -1,5 +1,6 @@
 import math
 
+import numpy as np
 import torch
 
 from bench.common import quantiles
@@ -254,14 +255,22 @@ def _log_rising_factorial(count, shape):
     count = count.to(dtype=torch.float64)
     shape = shape.to(dtype=torch.float64)
     rising = torch.zeros_like(count)
-    if not bool((count > 0).any()):
+    positive = count > 0
+    if not bool(positive.any()):
         return rising
-    largest = int(count.max().item())
-    if largest > 4096:
-        return torch.lgamma(shape + count) - torch.lgamma(shape)
-    rising = torch.where(count > 0, count * torch.log(shape), rising)
-    for step in range(largest):
-        rising = rising + torch.where(count > step, torch.log1p(float(step) / shape), torch.zeros_like(rising))
+    small = positive & (count <= 4096)
+    if bool(small.any()):
+        acc = torch.where(small, count * torch.log(shape), rising)
+        largest = int(count[small].max().item())
+        for step in range(largest):
+            acc = acc + torch.where(small & (count > step), torch.log1p(float(step) / shape), torch.zeros_like(acc))
+        rising = torch.where(small, acc, rising)
+    large = torch.nonzero(positive & (count > 4096), as_tuple=False).reshape(-1)
+    for index in large.tolist():
+        steps = int(count[index].item())
+        rate = float(shape[index].item())
+        terms = np.log1p(np.arange(1, steps, dtype=np.float64) / rate)
+        rising[index] = steps * math.log(rate) + float(terms.sum())
     return rising
 
 

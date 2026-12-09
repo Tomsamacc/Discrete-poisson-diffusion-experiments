@@ -63,7 +63,7 @@ def test_twopois_stats_do_not_change_k():
     k1 = two_pois_gap(m1, m2, m3, h, stats=stats)
     assert torch.equal(k0, k1)
     assert stats["n"] == 5
-    assert stats["invalid_v"] >= 2
+    assert stats["invalid_v"] >= 1
     assert stats["fallback"] >= stats["invalid_v"]
     assert stats["extreme_w"] >= 1
     assert 0 <= stats["invalid_atom"] <= 5

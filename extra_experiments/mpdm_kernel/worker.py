@@ -20,6 +20,11 @@ def _clock():
     return clock
 
 
+def _require_success(status):
+    if status not in {"completed", "early_stopped"}:
+        raise SystemExit(f"required_stage_failed:{status}")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--job", required=True, choices=("cpu", "prepare", "toy", "image", "meanonly", "eval"))
@@ -48,17 +53,16 @@ def main():
             from mpdm_kernel.train import train_toy
 
             status = train_toy(args.adapter, clock, device)
-            if status not in {"completed", "early_stopped"}:
-                raise SystemExit(f"required_stage_failed:{status}")
-            evaluate_toy(args.adapter, device, clock)
+            _require_success(status)
+            _require_success(evaluate_toy(args.adapter, device, clock))
             print({"toy": args.adapter, "status": status}, flush=True)
             return
         if args.job == "eval":
             if args.adapter is None:
                 for adapter in ("A", "B"):
-                    evaluate_toy(adapter, device, clock)
+                    _require_success(evaluate_toy(adapter, device, clock))
             else:
-                evaluate_image(args.adapter, int(args.seed), device, clock, steps=(32, 64, 128, 256, 512))
+                _require_success(evaluate_image(args.adapter, int(args.seed), device, clock, steps=(32, 64, 128, 256, 512)))
             return
         from mpdm_kernel.prepare_brainweb import DATA
         from mpdm_kernel.train import train_image, train_mean_only
@@ -67,13 +71,21 @@ def main():
             raise SystemExit("BrainWeb manifest is missing")
         if args.job == "image":
             status = train_image(args.adapter, int(args.seed), clock, device, DATA)
-            if status not in {"completed", "early_stopped"}:
-                raise SystemExit(f"required_stage_failed:{status}")
-            evaluate_image(args.adapter, int(args.seed), device, clock, steps=(128,))
+            _require_success(status)
+            _require_success(evaluate_image(args.adapter, int(args.seed), device, clock, steps=(128,)))
         else:
             status = train_mean_only(clock, device, DATA)
-            if status not in {"completed", "early_stopped"}:
-                raise SystemExit(f"required_stage_failed:{status}")
+            _require_success(status)
+            for adapter in ("A", "B"):
+                base = DATA.parents[0] / "meanonly" / adapter / "s0"
+                for name in ("checkpoint_examples_matched.pt", "checkpoint_time_matched.pt"):
+                    checkpoint_path = base / name
+                    if checkpoint_path.is_file():
+                        _require_success(evaluate_image(
+                            adapter, 0, device, clock, steps=(128,),
+                            root=base, checkpoint_path=checkpoint_path,
+                            eval_dirname="eval_" + name.replace(".pt", ""),
+                        ))
         print({"job": args.job, "adapter": args.adapter, "seed": args.seed, "status": status}, flush=True)
     except Exception:
         failed = RUN / "failures" / f"{args.job}_{args.adapter}_{args.seed}.json"

@@ -154,7 +154,11 @@ def ema_copy(model):
 @torch.no_grad()
 def ema_update(ema, model, decay):
     for pe, p in zip(ema.parameters(), model.parameters()):
-        pe.mul_(decay).add_(p.detach(), alpha=1.0 - decay)
+        source = p.detach()
+        if not p.requires_grad:
+            pe.copy_(source)
+        else:
+            pe.mul_(decay).add_(source, alpha=1.0 - decay)
     for be, b in zip(ema.buffers(), model.buffers()):
         be.copy_(b)
 
@@ -276,6 +280,7 @@ def train_epoch(model, ema, opt, loader, spec, args, device, step, show_zin, gra
     total = 0.0
     n = 0
     streak = 0
+    skipped = 0
     zin_stat = None
     for (x,) in loader:
         x = x.to(device, non_blocking=True)
@@ -328,27 +333,94 @@ def train_epoch(model, ema, opt, loader, spec, args, device, step, show_zin, gra
             )
             loss = loss + float(spec["lam"]) * pen
         opt.zero_grad(set_to_none=True)
-        if not torch.isfinite(loss):
+        if not bool(torch.isfinite(loss.detach()).item()):
             for mod in held:
                 mod.train()
             streak += 1
-            step += 1
+            skipped += 1
             if streak >= 20:
-                return total / max(n, 1), step, zin_stat, "nonfinite"
+                return total / max(n, 1), step, zin_stat, "nonfinite", skipped
             continue
         streak = 0
         loss.backward()
+        bad_grad = False
+        for parameter in model.parameters():
+            if parameter.grad is not None and not torch.isfinite(parameter.grad).all():
+                bad_grad = True
+        if bad_grad:
+            opt.zero_grad(set_to_none=True)
+            for mod in held:
+                mod.train()
+            return total / max(n, 1), step, zin_stat, "nonfinite_grad", skipped
         betas = (spec.get("beta2"), spec.get("beta3"))
         if any(b is not None and abs(float(b)) < 1e-8 for b in betas):
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         for mod in held:
             mod.train()
+        trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
+        weight_snap = [(parameter, parameter.detach().clone()) for parameter in trainable]
+        state_snap = []
+        for parameter in trainable:
+            slot = opt.state.get(parameter)
+            if slot is None:
+                state_snap.append((parameter, None))
+            else:
+                state_snap.append(
+                    (
+                        parameter,
+                        {key: value.detach().clone() if torch.is_tensor(value) else value for key, value in slot.items()},
+                    )
+                )
         opt.step()
+        bad_param = any(not torch.isfinite(parameter).all() for parameter in model.parameters())
+        bad_state = False
+        for parameter in trainable:
+            slot = opt.state.get(parameter)
+            if slot is None:
+                continue
+            for value in slot.values():
+                if torch.is_tensor(value) and not torch.isfinite(value).all():
+                    bad_state = True
+        if bad_param or bad_state:
+            with torch.no_grad():
+                for parameter, previous in weight_snap:
+                    parameter.copy_(previous)
+                for parameter, slot in state_snap:
+                    if slot is None:
+                        opt.state.pop(parameter, None)
+                        continue
+                    dest = opt.state[parameter]
+                    for key in list(dest.keys()):
+                        if key not in slot:
+                            del dest[key]
+                    for key, value in slot.items():
+                        if torch.is_tensor(value):
+                            if key not in dest or dest[key].shape != value.shape:
+                                dest[key] = value.clone()
+                            else:
+                                dest[key].copy_(value)
+                        else:
+                            dest[key] = value
+            opt.zero_grad(set_to_none=True)
+            return total / max(n, 1), step, zin_stat, "nonfinite_param", skipped
         ema_update(ema, model, args.ema)
         total += float(loss.detach()) * int(x.shape[0])
         n += int(x.shape[0])
         step += 1
-    return total / max(n, 1), step, zin_stat, None
+    return total / max(n, 1), step, zin_stat, None, skipped
+
+
+def jsonable_args(args):
+    payload = {}
+    for key, value in vars(args).items():
+        if key == "teacher":
+            continue
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            payload[key] = value
+    checkpoint = getattr(args, "teacher_checkpoint", None)
+    if checkpoint:
+        payload["teacher_checkpoint"] = str(checkpoint)
+    return payload
 
 
 def save_latest(path, model, ema, opt, epoch, step, best, bad, spec, args):
@@ -363,20 +435,26 @@ def save_latest(path, model, ema, opt, epoch, step, best, bad, spec, args):
             "best": float(best),
             "bad": int(bad),
             "spec": spec,
-            "args": vars(args),
+            "args": jsonable_args(args),
+            "conditioning": {
+                "lbd": float(args.lbd),
+                "t_eps": float(args.t_eps),
+                "gmin": float(args.t_eps) * float(args.lbd),
+            },
             "rng": capture_rng(),
         },
         path,
     )
 
 
-def save_ema(path, ema, epoch, val, spec):
+def save_ema(path, ema, epoch, val, spec, conditioning=None):
     torch.save(
         {
             "ema": ema.state_dict(),
             "epoch": int(epoch),
             "val": float(val),
             "spec": spec,
+            "conditioning": conditioning,
         },
         path,
     )
@@ -470,6 +548,7 @@ def main():
         teacher.eval()
         for q in teacher.parameters():
             q.requires_grad_(False)
+        args.teacher_checkpoint = str(spec["init"])
         args.teacher = teacher
     latest = out_dir / "latest.pt"
     start_epoch = 1
@@ -510,10 +589,16 @@ def main():
         opt = make_opt(model, spec, args)
         ema = ema_copy(model)
     if start_epoch > args.epochs:
-        write_json(out_dir / "finished.json", {"reason": "epochs", "epoch": args.epochs, "best": best})
+        write_json(out_dir / "finished.json", {
+            "reason": "epochs",
+            "epoch": args.epochs,
+            "best": best,
+            "qualifies_for_main_result": True,
+        })
         print("budget already reached", flush=True)
         return
-    write_json(out_dir / "run.json", {"spec": spec, "args": vars(args)})
+    conditioning = {"lbd": float(args.lbd), "t_eps": float(args.t_eps), "gmin": float(gmin)}
+    write_json(out_dir / "run.json", {"spec": spec, "args": jsonable_args(args), "conditioning": conditioning})
     history = []
     hist_path = out_dir / "history.json"
     if hist_path.is_file():
@@ -522,7 +607,7 @@ def main():
     grad_path = out_dir / "grads.jsonl"
     reason = "epochs"
     for epoch in range(start_epoch, args.epochs + 1):
-        tr, step, zin_stat, stop = train_epoch(
+        tr, step, zin_stat, stop, skipped = train_epoch(
             model,
             ema,
             opt,
@@ -539,12 +624,23 @@ def main():
                 f"zin min={zin_stat[0]:.4g} max={zin_stat[1]:.4g} frac>1={zin_stat[2]:.4g}",
                 flush=True,
             )
-        save_latest(latest, model, ema, opt, epoch, step, best, bad, spec, args)
         if stop:
-            reason = stop
-            break
+            finite = all(torch.isfinite(parameter).all() for parameter in model.parameters())
+            if finite:
+                save_latest(latest, model, ema, opt, epoch, step, best, bad, spec, args)
+            write_json(out_dir / "failed_numerical.json", {
+                "reason": stop,
+                "epoch": int(epoch),
+                "step": int(step),
+                "skipped": int(skipped),
+                "weights_restored": bool(finite),
+                "qualifies_for_main_result": False,
+            })
+            print(f"failed numerical reason={stop} epoch={epoch} step={step} skipped={skipped}", flush=True)
+            raise SystemExit(1)
+        save_latest(latest, model, ema, opt, epoch, step, best, bad, spec, args)
         if epoch % int(args.val_every) != 0 and epoch != args.epochs:
-            print(f"epoch {epoch} train {tr:.6g}", flush=True)
+            print(f"epoch {epoch} train {tr:.6g} skipped {skipped}", flush=True)
             continue
         val, val_l1, bins, l1_bins, val_id = evaluate(
             ema,
@@ -559,10 +655,19 @@ def main():
             args.train_power,
             args.train_steps,
         )
+        if not math.isfinite(val):
+            write_json(out_dir / "failed_numerical.json", {
+                "reason": "nonfinite_val",
+                "epoch": int(epoch),
+                "step": int(step),
+                "qualifies_for_main_result": False,
+            })
+            print(f"failed numerical reason=nonfinite_val epoch={epoch}", flush=True)
+            raise SystemExit(1)
         if val < best:
             best = val
             bad = 0
-            save_ema(out_dir / "best_ema.pt", ema, epoch, val, spec)
+            save_ema(out_dir / "best_ema.pt", ema, epoch, val, spec, conditioning)
         else:
             bad += 1
         row = {
@@ -573,21 +678,28 @@ def main():
             "val_id": val_id,
             "bad": bad,
             "best": best,
+            "skipped": int(skipped),
             "bins": bins,
             "l1_bins": l1_bins,
         }
         history.append(row)
         write_json(hist_path, history)
         print(
-            f"epoch {epoch} train {tr:.6g} val {val:.6g} val_l1 {val_l1:.6g} val_id {val_id:.6g} bad {bad} best {best:.6g}",
+            f"epoch {epoch} train {tr:.6g} val {val:.6g} val_l1 {val_l1:.6g} val_id {val_id:.6g} bad {bad} best {best:.6g} skipped {skipped}",
             flush=True,
         )
         save_latest(latest, model, ema, opt, epoch, step, best, bad, spec, args)
         if bad >= int(args.patience):
             reason = "patience"
             break
-    save_ema(out_dir / "ema_final.pt", ema, epoch, best, spec)
-    write_json(out_dir / "finished.json", {"reason": reason, "epoch": int(epoch), "best": best, "bad": bad})
+    save_ema(out_dir / "ema_final.pt", ema, epoch, best, spec, conditioning)
+    write_json(out_dir / "finished.json", {
+        "reason": reason,
+        "epoch": int(epoch),
+        "best": best,
+        "bad": bad,
+        "qualifies_for_main_result": True,
+    })
     print(f"finished reason={reason} epoch={epoch} best={best:.6g}", flush=True)
 
 

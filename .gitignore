@@ -54,6 +54,7 @@ test_exp/*.txt
 **/write_*.py
 
 # Cluster launchers and CCDB job leftovers stay on this machine.
+/cluster_jobs/
 *.sbatch
 **/*.sbatch
 slurm-*

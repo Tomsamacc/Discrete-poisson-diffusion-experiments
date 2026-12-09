@@ -94,27 +94,33 @@ def two_point(m1, m2, m3, clamp):
     m1 = np.asarray(m1, dtype=np.float64)
     m2 = np.asarray(m2, dtype=np.float64)
     m3 = np.asarray(m3, dtype=np.float64)
-    v_raw = m2 - m1 * m1
+    intensity = np.maximum(np.abs(m1), np.sqrt(np.maximum(np.abs(m2), 0.0)))
+    unit = np.where(intensity > 0.0, intensity, 1.0)
+    n1 = m1 / unit
+    n2 = m2 / np.square(unit)
+    n3 = m3 / np.power(unit, 3)
+    v_raw = n2 - n1 * n1
     v = np.maximum(v_raw, 0.0)
-    c3 = m3 - 3.0 * m1 * m2 + 2.0 * m1 ** 3
+    c3 = n3 - 3.0 * n1 * n2 + 2.0 * n1 ** 3
     sigma = np.sqrt(v)
-    g = c3 / np.maximum(sigma ** 3, 1e-12)
+    moment_scale = np.maximum(np.abs(n2), np.square(np.maximum(n1, 0.0)))
+    thin = (n1 <= 0.0) | (v_raw <= 256.0 * np.finfo(np.float64).eps * moment_scale)
+    safe_sigma = np.where(sigma > 0.0, sigma, 1.0)
+    g = c3 / np.power(safe_sigma, 3)
     w_raw = 0.5 * (1.0 + g / np.sqrt(g * g + 4.0))
-    moment_scale = np.maximum(np.abs(m2), np.square(np.maximum(m1, 0.0)))
-    thin = (m1 <= 0.0) | (v_raw <= 256.0 * np.finfo(np.float64).eps * moment_scale)
     if clamp:
         w = np.clip(w_raw, 1e-4, 1.0 - 1e-4)
     else:
         w = w_raw
-    x1 = m1 - sigma * np.sqrt(np.maximum(1.0 - w, 0.0) / np.maximum(w, 1e-300))
-    x2 = m1 + sigma * np.sqrt(np.maximum(w, 0.0) / np.maximum(1.0 - w, 1e-300))
+    x1 = (n1 - sigma * np.sqrt(np.maximum(1.0 - w, 0.0) / np.maximum(w, 1e-300))) * unit
+    x2 = (n1 + sigma * np.sqrt(np.maximum(w, 0.0) / np.maximum(1.0 - w, 1e-300))) * unit
     bad = thin | (x1 < -1e-10) | (x2 < -1e-10) | ~np.isfinite(x1) | ~np.isfinite(x2) | ~np.isfinite(w)
     if clamp:
         fallback = thin | (x1 < 0.0)
     else:
         fallback = bad & ~thin
     return {
-        "v_raw": v_raw,
+        "v_raw": v_raw * np.square(unit),
         "w_raw": w_raw,
         "w": w,
         "x1": x1,

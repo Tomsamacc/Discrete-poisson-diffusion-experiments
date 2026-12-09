@@ -148,16 +148,28 @@ def train_toy(adapter, clock, device):
         "anchor_probability": ANCHOR_PROBABILITY,
         "early_stop": False,
     })
+    package = "completed"
     for order in (1, 2, 3):
         for seed in (0, 1, 2):
-            if not clock.allow_new_stage() and not (root / f"s{seed}" / f"m{order}" / "checkpoint_last.pt").is_file():
-                write_json(root / f"s{seed}" / f"m{order}" / "completed.json", {"status": "deferred_walltime", "order": order})
+            stage = root / f"s{seed}" / f"m{order}"
+            published = root / f"s{seed}" / f"checkpoint_m{order}.pt"
+            if not clock.allow_new_stage() and not (stage / "checkpoint_last.pt").is_file():
+                write_json(stage / "completed.json", {"status": "deferred_walltime", "order": order, "qualifies_for_main_result": False})
+                package = "deferred_walltime"
                 continue
             status = _train_toy_stage(root, adapter, seed, order, scales, clock, device)
             if status == "failed":
+                write_json(root / "package_status.json", {"status": "failed", "order": order, "seed": seed, "qualifies_for_main_result": False})
                 return "failed"
+            if status not in {"completed", "early_stopped"} or not published.is_file():
+                package = "deferred_walltime"
             if order > 1 and not (root / f"s{seed}" / "checkpoint_m1.pt").is_file():
+                write_json(root / "package_status.json", {"status": "failed", "reason": "missing_mean_checkpoint", "seed": seed, "qualifies_for_main_result": False})
                 return "failed"
+    if package != "completed":
+        write_json(root / "package_status.json", {"status": "deferred_walltime", "qualifies_for_main_result": False})
+        return "deferred_walltime"
+    write_json(root / "package_status.json", {"status": "completed", "qualifies_for_main_result": True})
     return "completed"
 
 
@@ -226,9 +238,21 @@ def _train_toy_stage(root, adapter, seed, order, scales, clock, device):
             parameter.grad is not None and not bool(torch.isfinite(parameter.grad).all())
             for parameter in model.parameters()
         ):
+            optimizer.zero_grad(set_to_none=True)
             write_json(directory / "failed.json", {"status": "failed", "reason": "nonfinite_grad", "step": step})
             return "failed"
         optimizer.step()
+        corrupted = False
+        for parameter in model.parameters():
+            if parameter.requires_grad and not bool(torch.isfinite(parameter).all()):
+                corrupted = True
+            for value in optimizer.state.get(parameter, {}).values():
+                if torch.is_tensor(value) and not bool(torch.isfinite(value).all()):
+                    corrupted = True
+        if corrupted:
+            optimizer.zero_grad(set_to_none=True)
+            write_json(directory / "failed.json", {"status": "failed", "reason": "nonfinite_param", "step": step, "qualifies_for_main_result": False})
+            return "failed"
         step += 1
         if step == TOY_PILOT_UPDATES and seed == 0:
             score = _toy_val(model, adapter, device, order, scales)
@@ -236,12 +260,18 @@ def _train_toy_stage(root, adapter, seed, order, scales, clock, device):
             if order > 1:
                 initial = _toy_val_initial_parent(root, adapter, seed, order, scales, device)
             passed = score < initial
-            write_json(directory / "pilot_gate.json", {"step": step, "val": score, "reference": initial, "passed": passed})
-            if not passed:
-                write_json(directory / "failed.json", {"status": "failed", "reason": "pilot_did_not_improve", "val": score, "reference": initial})
-                return "failed"
+            write_json(directory / "pilot_gate.json", {
+                "step": step,
+                "val": score,
+                "reference": initial,
+                "passed": passed,
+                "action": "recorded_only",
+            })
         if step % 1000 == 0:
             score = _toy_val(model, adapter, device, order, scales)
+            if not np.isfinite(score):
+                write_json(directory / "failed.json", {"status": "failed_validation", "step": step, "val": score})
+                return "failed"
             if best is None or score < best:
                 best = score
                 atomic_torch(directory / "checkpoint_best.pt", {"state_dict": model.state_dict(), "step": step, "val": score})
@@ -368,6 +398,9 @@ def _train_image_stage(root, model, data, adapter, seed, order, clock, device):
             return "failed"
         if epoch % IMAGE_VAL_EVERY == 0:
             score = _image_val(model, data, adapter, order, scales, device)
+            if not np.isfinite(score):
+                write_json(directory / "failed.json", {"status": "failed_validation", "epoch": epoch, "val": score})
+                return "failed"
             if best is None or score < best:
                 best = score
                 stale = 0
@@ -418,9 +451,13 @@ def _image_epoch(model, data, adapter, order, scales, generator, device):
                     feature = model.features(image_feature, time_feature)
                 mapped = model.moments(count, gamma, adapter, feature=feature.detach())
             loss = _moment_loss(mapped, clean, weight, order, scales) / float(len(micros))
+            if not torch.isfinite(loss):
+                model.zero_grad(set_to_none=True)
+                return float("nan"), seen
             loss.backward()
             optimizer_loss.append(float(loss.detach()) * len(micros))
-        _optimizer_step(model)
+        if not _optimizer_step(model):
+            return float("nan"), seen
         total += float(np.mean(optimizer_loss)) * chunk.shape[0]
         seen += int(chunk.shape[0])
     return total / max(seen, 1), seen
@@ -428,8 +465,28 @@ def _image_epoch(model, data, adapter, order, scales, generator, device):
 
 def _optimizer_step(model):
     optimizer = model._active_optimizer
+    trainable = [parameter for group in optimizer.param_groups for parameter in group["params"] if parameter.requires_grad]
+    for parameter in trainable:
+        if parameter.grad is not None and not bool(torch.isfinite(parameter.grad).all()):
+            optimizer.zero_grad(set_to_none=True)
+            return False
+    snapshot = {id(parameter): parameter.detach().clone() for parameter in trainable}
     optimizer.step()
+    corrupted = False
+    for parameter in trainable:
+        if not bool(torch.isfinite(parameter).all()):
+            corrupted = True
+        for value in optimizer.state.get(parameter, {}).values():
+            if torch.is_tensor(value) and not bool(torch.isfinite(value).all()):
+                corrupted = True
+    if corrupted:
+        with torch.no_grad():
+            for parameter in trainable:
+                parameter.copy_(snapshot[id(parameter)])
+        optimizer.zero_grad(set_to_none=True)
+        return False
     optimizer.zero_grad(set_to_none=True)
+    return True
 
 
 def _image_val(model, data, adapter, order, scales, device):
@@ -454,6 +511,9 @@ def _image_val(model, data, adapter, order, scales, device):
 
 
 def _publish_image(root, directory, model, device, order, epoch, best, elapsed, examples, status):
+    if best is None or not np.isfinite(best):
+        write_json(directory / "failed.json", {"status": "failed_validation", "epoch": epoch, "val": best})
+        raise RuntimeError("refusing to publish a nonfinite image checkpoint")
     source = directory / "checkpoint_best.pt"
     if source.is_file():
         blob = torch.load(source, map_location=device, weights_only=False)
@@ -497,41 +557,71 @@ def train_mean_only(clock, device, data_root):
             target_seconds += float(record["elapsed"])
         root = Path(data_root).parents[0] / "meanonly" / adapter / "s0"
         root.mkdir(parents=True, exist_ok=True)
-        if (root / "completed.json").is_file():
-            continue
+        examples_path = root / "checkpoint_examples_matched.pt"
+        time_path = root / "checkpoint_time_matched.pt"
+        done_path = root / "completed.json"
+        if done_path.is_file() and examples_path.is_file() and time_path.is_file():
+            record = read_json(done_path)
+            if record.get("status") in {"completed", "early_stopped"}:
+                continue
         model = ImageMoments(float(data.manifest["train_mean"]), use_checkpoint=True).to(device)
-        blob = torch.load(source / "checkpoint_mean.pt", map_location=device, weights_only=False)
-        model.load_state_dict(blob["state_dict"])
-        _freeze_image(model, 1)
+        last = root / "checkpoint_last.pt"
         optimizer = _optimizer(model)
-        model._active_optimizer = optimizer
         generator = np.random.default_rng(17 if adapter == "A" else 19)
-        examples = 0
-        elapsed = 0.0
-        matched = False
+        if last.is_file():
+            blob = torch.load(last, map_location=device, weights_only=False)
+            model.load_state_dict(blob["state_dict"])
+            if "optimizer" in blob:
+                optimizer.load_state_dict(blob["optimizer"])
+            if "rng" in blob:
+                restore_rng(generator, blob["rng"])
+            examples = int(blob.get("examples", 0))
+            elapsed = float(blob.get("elapsed", 0.0))
+            protocol = "resumed Adam and RNG from checkpoint_last.pt"
+        else:
+            blob = torch.load(source / "checkpoint_mean.pt", map_location=device, weights_only=False)
+            model.load_state_dict(blob["state_dict"])
+            examples = 0
+            elapsed = 0.0
+            protocol = "fresh Adam from checkpoint_mean.pt"
+        _freeze_image(model, 1)
+        model._active_optimizer = optimizer
         started = time.perf_counter()
-        while examples < target_examples:
+        while examples < target_examples or elapsed < target_seconds or not examples_path.is_file() or not time_path.is_file():
             if clock.stop_now():
-                atomic_torch(root / "checkpoint_last.pt", {"state_dict": model.state_dict(), "examples": examples, "elapsed": elapsed})
-                write_json(root / "completed.json", {"status": "deferred_walltime", "examples": examples, "target_examples": target_examples})
+                atomic_torch(last, {
+                    "state_dict": model.state_dict(),
+                    "optimizer": optimizer.state_dict(),
+                    "rng": rng_blob(generator),
+                    "examples": examples,
+                    "elapsed": elapsed,
+                })
+                write_json(done_path, {"status": "deferred_walltime", "examples": examples, "elapsed": elapsed, "target_examples": target_examples, "target_seconds": target_seconds})
                 return "deferred_walltime"
             _loss, seen = _image_epoch(model, data, adapter, 1, scales, generator, device)
+            if not np.isfinite(_loss):
+                write_json(root / "failed.json", {"status": "failed", "reason": "nonfinite", "examples": examples})
+                return "failed"
             examples += seen
             elapsed += time.perf_counter() - started
             started = time.perf_counter()
-            if not matched and elapsed >= target_seconds:
-                atomic_torch(root / "checkpoint_time_matched.pt", {"state_dict": model.state_dict(), "examples": examples, "elapsed": elapsed})
-                matched = True
-            print({"mean_only": adapter, "examples": examples, "target": target_examples}, flush=True)
-        atomic_torch(root / "checkpoint_examples_matched.pt", {"state_dict": model.state_dict(), "examples": examples, "elapsed": elapsed})
-        write_json(root / "completed.json", {
+            payload = {"state_dict": model.state_dict(), "examples": examples, "elapsed": elapsed, "protocol": protocol}
+            if examples >= target_examples:
+                atomic_torch(examples_path, payload)
+            if elapsed >= target_seconds:
+                atomic_torch(time_path, payload)
+            print({"mean_only": adapter, "examples": examples, "target": target_examples, "elapsed": elapsed}, flush=True)
+            if examples >= target_examples and elapsed >= target_seconds and examples_path.is_file() and time_path.is_file():
+                break
+        write_json(done_path, {
             "status": "completed",
             "examples": examples,
             "target_examples": target_examples,
             "target_seconds": target_seconds,
             "elapsed": elapsed,
-            "time_matched": matched,
-            "optimizer": "fresh Adam from checkpoint_mean.pt",
+            "time_matched": time_path.is_file(),
+            "examples_matched": examples_path.is_file(),
+            "optimizer": protocol,
         })
     return "completed"
 

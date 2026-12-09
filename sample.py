@@ -7,7 +7,7 @@ import numpy as np
 import torch
 
 from loss.consistency import assemble_log_s
-from loss.loss import full_bregman, higher_moment_maps, linked_mean, moments_from_ratio_pred
+from loss.loss import full_bregman, higher_moment_maps, linked_mean, moments_from_ratio_pred, two_point_atoms
 from loss.oracle import gamma_bin_index, oracle_moments
 from model.small_diffusion import PoissonDiscreteDiffusionModel
 from train import ROOT, load_yaml, pair_or_none, resolve, str2bool
@@ -232,73 +232,62 @@ def step_from_moments(z, h, kernel, moms, stats=None):
     raise ValueError(kernel)
 
 
+def _record_two_pois(stats, info, m1, m2, m3):
+    n = int(m1.numel())
+    stats["n"] = int(stats.get("n", 0)) + n
+    stats["implementation_id"] = info["implementation_id"]
+    stats["invalid_v"] = int(stats.get("invalid_v", 0)) + int(info["thin"].sum().item())
+    stats["invalid_atom"] = int(stats.get("invalid_atom", 0)) + int(info["bad_atom"].sum().item())
+    stats["extreme_w"] = int(stats.get("extreme_w", 0)) + int(info["extreme"].sum().item())
+    stats["fallback"] = int(stats.get("fallback", 0)) + int(info["fallback"].sum().item())
+    requested = (m1.double(), m2.double(), m3.double())
+    for key, got, src in (
+        ("m1_abs_error", info["m1_eff"], requested[0]),
+        ("m2_abs_error", info["m2_eff"], requested[1]),
+        ("m3_abs_error", info["m3_eff"], requested[2]),
+    ):
+        stats[key] = float(stats.get(key, 0.0)) + float((got.reshape(-1) - src.reshape(-1)).abs().sum())
+
+
 def two_pois_gap(m1, m2, m3, h, stats=None):
     """3-moment two-point mix: K ~ w Pois(h x1) + (1-w) Pois(h x2).
 
-    Fallback to Pois(h m1) when m1<=0, v is below tolerance, or x1<0.
-    w is clamped to [1e-4, 1-1e-4] before the atoms are built.
-    stats counts rows. extreme_w uses the unclamped weight and does not change K.
+    Atoms come from two_point_atoms (cifar_twopois_unit_v1): the weight is not
+    clamped, and an infeasible row falls back to Pois(h m1). Recording stats
+    does not draw any extra random numbers.
     """
-    v = (m2 - m1 * m1).clamp_min(0.0)
-    c3 = m3 - 3.0 * m1 * m2 + 2.0 * m1.pow(3)
-    m_safe = m1.clamp_min(1e-8)
-    thin = (m1 <= 0) | (v <= 1e-8 * m_safe)
-    sigma = v.sqrt()
-    g = c3 / sigma.pow(3).clamp_min(1e-12)
-    w_raw = 0.5 * (1.0 + g / (g.square() + 4.0).sqrt())
-    w = w_raw.clamp(1e-4, 1.0 - 1e-4)
-    x1 = m1 - sigma * ((1.0 - w) / w).sqrt()
-    x2 = m1 + sigma * (w / (1.0 - w)).sqrt()
+    info = two_point_atoms(m1, m2, m3)
     if stats is not None:
-        n = int(m1.numel())
-        stats["n"] = int(stats.get("n", 0)) + n
-        stats["invalid_v"] = int(stats.get("invalid_v", 0)) + int(thin.sum().item())
-        bad_atom = (~thin) & (
-            (x1 < 0) | (x2 < 0) | ~torch.isfinite(x1) | ~torch.isfinite(x2) | ~torch.isfinite(w_raw)
-        )
-        stats["invalid_atom"] = int(stats.get("invalid_atom", 0)) + int(bad_atom.sum().item())
-        extreme = (~thin) & torch.isfinite(w_raw) & ((w_raw < 0.01) | (w_raw > 0.99))
-        stats["extreme_w"] = int(stats.get("extreme_w", 0)) + int(extreme.sum().item())
-        fallback = thin | (x1 < 0)
-        stats["fallback"] = int(stats.get("fallback", 0)) + int(fallback.sum().item())
+        _record_two_pois(stats, info, m1, m2, m3)
+    w = info["w"].to(dtype=m1.dtype)
+    x1 = info["x1"].to(dtype=m1.dtype)
+    x2 = info["x2"].to(dtype=m1.dtype)
+    usable = ~info["fallback"]
+    rate1 = torch.where(usable, x1.clamp_min(0), torch.zeros_like(x1))
+    rate2 = torch.where(usable, x2.clamp_min(0), torch.zeros_like(x2))
     k_p = torch.poisson((h * m1).clamp_min(0.0))
     pick = torch.rand_like(m1)
     k_mix = torch.where(
         pick < w,
-        torch.poisson((h * x1).clamp_min(0.0)),
-        torch.poisson((h * x2).clamp_min(0.0)),
+        torch.poisson((h * rate1).clamp_min(0.0)),
+        torch.poisson((h * rate2).clamp_min(0.0)),
     )
-    k_mix = torch.where(x1 < 0, k_p, k_mix)
-    return torch.where(thin, k_p, k_mix)
+    return torch.where(info["fallback"], k_p, k_mix)
 
 
 def two_pois_moment_flags(m1, m2, m3):
     """Same masks as two_pois_gap, without drawing K."""
-    m1 = m1.reshape(-1)
-    m2 = m2.reshape(-1)
-    m3 = m3.reshape(-1)
-    v_raw = m2 - m1 * m1
-    v = v_raw.clamp_min(0.0)
-    c3 = m3 - 3.0 * m1 * m2 + 2.0 * m1.pow(3)
-    m_safe = m1.clamp_min(1e-8)
-    thin = (m1 <= 0) | (v <= 1e-8 * m_safe)
-    sigma = v.sqrt()
-    g = c3 / sigma.pow(3).clamp_min(1e-12)
-    w_raw = 0.5 * (1.0 + g / (g.square() + 4.0).sqrt())
-    w = w_raw.clamp(1e-4, 1.0 - 1e-4)
-    x1 = m1 - sigma * ((1.0 - w) / w).sqrt()
-    x2 = m1 + sigma * (w / (1.0 - w)).sqrt()
-    bad_atom = (~thin) & (
-        (x1 < 0) | (x2 < 0) | ~torch.isfinite(x1) | ~torch.isfinite(x2) | ~torch.isfinite(w_raw)
-    )
-    extreme = (~thin) & torch.isfinite(w_raw) & ((w_raw < 0.01) | (w_raw > 0.99))
-    fallback = thin | (x1 < 0)
+    info = two_point_atoms(m1, m2, m3)
     return {
-        "v_le_0": v_raw <= 0,
-        "thin": thin,
-        "bad_atom": bad_atom,
-        "extreme": extreme,
-        "fallback": fallback,
+        "implementation_id": info["implementation_id"],
+        "v_le_0": info["v_le_0"],
+        "thin": info["thin"],
+        "bad_atom": info["bad_atom"],
+        "extreme": info["extreme"],
+        "fallback": info["fallback"],
+        "m1_eff": info["m1_eff"],
+        "m2_eff": info["m2_eff"],
+        "m3_eff": info["m3_eff"],
     }
 
 

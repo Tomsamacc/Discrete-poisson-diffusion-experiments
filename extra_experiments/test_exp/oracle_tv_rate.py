@@ -238,10 +238,14 @@ def step_stats(prior, gamma, h):
         if kernel == "twopois":
             valid = ~np.asarray(fb, dtype=bool)
         upper = row_tv(qe, te, qk, tk)
-        upper = np.where(valid, upper, 0.0)
+        invalid_row = ~valid
+        # An undefined ideal atom is not a zero-error transition. TV of one
+        # state is at most 1, so the missing rows contribute their probability.
+        filled = np.where(valid, upper, 1.0)
         out[kernel] = {
-            "tv": float(np.dot(mass, upper)),
-            "invalid": float(np.dot(mass, (~valid).astype(np.float64))),
+            "tv": float(np.dot(mass, np.where(valid, upper, 0.0))),
+            "tv_bound": float(np.dot(mass, filled)),
+            "invalid": float(np.dot(mass, invalid_row.astype(np.float64))),
             "budget": float(np.dot(mass, factor[kernel])),
         }
     out["miss"] = miss
@@ -250,14 +254,14 @@ def step_stats(prior, gamma, h):
 
 def path_row(prior, steps, schedule):
     hs, gammas = schedule_gaps(schedule, steps, GMAX)
-    acc = {k: {"tv": 0.0, "invalid": 0.0, "budget": 0.0} for k in KERNELS}
+    acc = {k: {"tv": 0.0, "tv_bound": 0.0, "invalid": 0.0, "budget": 0.0} for k in KERNELS}
     miss = 0.0
     t0 = time.perf_counter()
     for h, gamma in zip(hs, gammas):
         got = step_stats(prior, float(gamma), float(h))
         miss += float(got["miss"])
         for kernel in KERNELS:
-            for key in ("tv", "invalid", "budget"):
+            for key in ("tv", "tv_bound", "invalid", "budget"):
                 acc[kernel][key] += got[kernel][key]
     sec = time.perf_counter() - t0
     rows = []
@@ -269,7 +273,12 @@ def path_row(prior, steps, schedule):
                 "T": int(steps),
                 "kernel": kernel,
                 "order": ORDER[kernel],
+                "quantity": "sum_of_one_step_local_tv_bounds",
                 "path_tv": acc[kernel]["tv"],
+                "sum_one_step_local_tv_valid_only": acc[kernel]["tv"],
+                "sum_one_step_tv_bound": acc[kernel]["tv_bound"],
+                "bound_capped_at_1": min(1.0, acc[kernel]["tv_bound"]),
+                "informative": acc[kernel]["invalid"] == 0.0,
                 "budget": acc[kernel]["budget"],
                 "scaled": acc[kernel]["tv"] * float(steps) ** ORDER[kernel],
                 "invalid_mass": acc[kernel]["invalid"],
@@ -302,7 +311,7 @@ def verdict(slope, invalid, tvs, ts):
     tvs = np.asarray(tvs, dtype=np.float64)
     frac = [float(inv) / float(t) for inv, t in zip(invalid, ts)]
     if frac and max(frac) > 0.05:
-        return "invalid"
+        return "uninformative_invalid_mass"
     if np.nanmax(tvs) < 1e-6:
         return "exact"
     if slope is None:
@@ -352,14 +361,15 @@ def save_plot(rows, path):
                     if row["dataset"] == dataset and row["schedule"] == schedule and row["kernel"] == kernel
                 ]
                 pts = sorted(pts, key=lambda r: r["T"])
+                pts = [row for row in pts if row.get("informative", True)]
                 if not pts:
                     continue
                 xs = [r["T"] for r in pts]
-                ys = [max(r["path_tv"], 1e-16) for r in pts]
+                ys = [max(r["sum_one_step_local_tv_valid_only"], 1e-16) for r in pts]
                 ax.loglog(xs, ys, ls=ls, color=colors[kernel], marker="o", ms=3.5, label=f"{kernel} {schedule}")
         ax.set_title(dataset)
         ax.set_xlabel("T")
-        ax.set_ylabel("path TV")
+        ax.set_ylabel("sum of one-step local TV bounds")
         ax.grid(True, which="both", alpha=0.3)
     for ax in axes.ravel()[n:]:
         ax.axis("off")
@@ -390,7 +400,8 @@ def summarize(rows):
                 pts = sorted(pts, key=lambda r: r["T"])
                 if not pts:
                     continue
-                fit = fit_slope([r["T"] for r in pts], [r["path_tv"] for r in pts])
+                usable = [r for r in pts if r.get("informative", r.get("invalid_mass", 0.0) == 0.0)]
+                fit = None if len(usable) < 3 else fit_slope([r["T"] for r in usable], [r["sum_one_step_local_tv_valid_only"] for r in usable])
                 if fit is not None:
                     fit = dict(fit)
                     fit["target"] = -float(ORDER[kernel])
@@ -456,8 +467,8 @@ def main():
         "gamma_max": GMAX,
         "T": list(tgrid),
         "datasets": list(names),
-        "quantity": "sum over steps of E[one-step TV] under the exact forward marginal. Ideal oracle kernels, no clamps.",
-        "orders": {"poisson": "path TV ~ 1/T", "nb": "path TV ~ 1/T^2", "twopois": "path TV ~ 1/T^3"},
+        "quantity": "sum over steps of E[one-step local TV] under the exact forward marginal. This is not the TV of the joint trajectory. path_tv keeps the valid-row sum; invalid ideal two-Poisson rows are excluded from that sum and counted in invalid_mass. sum_one_step_tv_bound charges those rows TV=1. A positive invalid_mass makes the row uninformative as a certificate.",
+        "orders": {"poisson": "valid-row local-TV sum ~ 1/T", "nb": "valid-row local-TV sum ~ 1/T^2", "twopois": "valid-row local-TV sum ~ 1/T^3"},
         "budget": "poisson sums h^2 E[v]. nb sums h^3 E[|delta3|]. twopois sums h^4 E[|delta4|]. delta3/delta4 are kernel residuals, not central moments. These are local one-step factors, not a joint-trajectory TV for correlated vectors.",
         "exact_cases": "gamma_ltj with the NB kernel is the exact transition, so its path TV should sit on the numerical floor.",
         "verdicts": fitted,

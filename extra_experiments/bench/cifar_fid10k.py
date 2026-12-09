@@ -74,7 +74,7 @@ def main():
         "checkpoint": str(ckpt),
         "checkpoint_sha256": checkpoint_sha,
         "gamma_max": float(args.gamma_max),
-        "schedule": "quadratic",
+        "schedule": "quadratic" if float(args.power) == 2.0 else "constant",
         "power": float(args.power),
         "T": int(args.steps),
         "kernels": allowed,
@@ -82,7 +82,7 @@ def main():
         "kernels_skipped": skipped,
         "heads": heads,
         "decoder": "terminal_mean" if args.decoder == "terminal_mean" else "raw_count",
-        "actual_nfe": int(args.steps) + 1,
+        "actual_nfe": int(args.steps) + (1 if args.decoder == "terminal_mean" else 0),
         "n": int(args.n),
         "batch": int(args.batch),
         "sample_seed": int(args.sample_seed),
@@ -91,6 +91,12 @@ def main():
         "inception_sha256": sha256_file(INCEPT),
         "metric": "fid10k_inception_legacy_train_ref",
     }
+    legacy_gmin = 1e-4 * float(args.gamma_max)
+    stored = (blob.get("conditioning") or {}).get("gmin")
+    gmin = float(stored) if stored is not None else legacy_gmin
+    if abs(gmin - legacy_gmin) > 1e-12 * max(1.0, abs(legacy_gmin)):
+        config["gmin"] = gmin
+        config["gmin_source"] = "checkpoint"
     kernels = allowed
     run_id = config_hash(config)
     dest = Path(args.output) / checkpoint_sha[:12] / f"T{args.steps}" / run_id[:12]
@@ -98,7 +104,6 @@ def main():
         print(f"skip {dest}")
         return
     device = torch.device("cuda")
-    gmin = 1e-4 * float(args.gamma_max)
     model = CifarPoissonNet(int(spec["heads"]), gmin, int(spec.get("size", 32))).to(device)
     model.load_state_dict(blob["ema"])
     model.eval()
@@ -109,7 +114,9 @@ def main():
     t_all = time.perf_counter()
     for kernel in kernels:
         print(f"fid10k T={args.steps} {kernel} n={args.n}", flush=True)
-        timing = time_kernel(model, spec, kernel, args.steps, args.batch, args.gamma_max, args.power, gmin, device)
+        timing = time_kernel(
+            model, spec, kernel, args.steps, args.batch, args.gamma_max, args.power, gmin, device, args.decoder
+        )
         seed_all(args.sample_seed)
         t0 = time.perf_counter()
         raw, stats = generate(
@@ -127,7 +134,17 @@ def main():
             args.decoder,
         )
         sample_seconds = time.perf_counter() - t0
-        if not torch.isfinite(raw).all():
+        diagnostics_finite = stats is None or stats.get("diagnostics_finite") is not False
+        if not torch.isfinite(raw).all() or not diagnostics_finite or float((stats or {}).get("nonfinite_fraction") or 0.0) > 0.0:
+            atomic_json(dest / f"{kernel}_failed.json", {
+                "qualifies_for_main_result": False,
+                "status": "failed_sampling",
+                "reason": "nonfinite_path_or_diagnostics",
+                "kernel": kernel,
+                "diagnostics_finite": None if stats is None else bool(stats.get("diagnostics_finite")),
+                "nonfinite_fraction": None if stats is None else stats.get("nonfinite_fraction"),
+                "path_failure_count": None if stats is None else stats.get("path_failure_count"),
+            })
             raise RuntimeError(f"nonfinite output {kernel}")
         u8 = (clip_image(raw) * 255.0).round().to(torch.uint8)
         u8_np = u8.numpy()
