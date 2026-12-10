@@ -1,0 +1,9 @@
+# Matched-backbone Gaussian DDPM FID-10k budget curve.
+# Poisson/NB terminal_mean T has actual NFE T+1; DDPM actual_nfe = steps.
+# Columns: run_dir|ref_npz|dataset|n|steps
+/home/tomsama/scratch/Discrete-poisson-diffusion-experiments/experiments/cifar/ddpm/g100/s0|/home/tomsama/scratch/Discrete-poisson-diffusion-experiments/experiments/cifar/focus/screen/cifar10_train_inception.npz|cifar10|10000|21
+/home/tomsama/scratch/Discrete-poisson-diffusion-experiments/experiments/cifar/ddpm/g100/s0|/home/tomsama/scratch/Discrete-poisson-diffusion-experiments/experiments/cifar/focus/screen/cifar10_train_inception.npz|cifar10|10000|51
+/home/tomsama/scratch/Discrete-poisson-diffusion-experiments/experiments/cifar/ddpm/g100/s0|/home/tomsama/scratch/Discrete-poisson-diffusion-experiments/experiments/cifar/focus/screen/cifar10_train_inception.npz|cifar10|10000|101
+/home/tomsama/scratch/Discrete-poisson-diffusion-experiments/experiments/cifar100/ddpm/g100/s0|/home/tomsama/scratch/Discrete-poisson-diffusion-experiments/experiments/cifar100/cifar100_train_inception.npz|cifar100|10000|21
+/home/tomsama/scratch/Discrete-poisson-diffusion-experiments/experiments/cifar100/ddpm/g100/s0|/home/tomsama/scratch/Discrete-poisson-diffusion-experiments/experiments/cifar100/cifar100_train_inception.npz|cifar100|10000|51
+/home/tomsama/scratch/Discrete-poisson-diffusion-experiments/experiments/cifar100/ddpm/g100/s0|/home/tomsama/scratch/Discrete-poisson-diffusion-experiments/experiments/cifar100/cifar100_train_inception.npz|cifar100|10000|101

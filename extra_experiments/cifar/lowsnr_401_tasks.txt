@@ -1,0 +1,10 @@
+/home/tomsama/scratch/Discrete-poisson-diffusion-experiments/experiments/cifar/gmax/lbd100/s0/a0_bounded/best_ema.pt|gmax_s0
+/home/tomsama/scratch/Discrete-poisson-diffusion-experiments/experiments/cifar/gmax/lbd100/s1/a0_bounded/best_ema.pt|gmax_s1
+/home/tomsama/scratch/Discrete-poisson-diffusion-experiments/experiments/cifar/gmax/lbd100/s2/a0_bounded/best_ema.pt|gmax_s2
+/home/tomsama/scratch/Discrete-poisson-diffusion-experiments/experiments/cifar/tier1/s0/m23_moment/best_ema.pt|tier1_m23_moment_s0
+/home/tomsama/scratch/Discrete-poisson-diffusion-experiments/experiments/cifar/free/s0/m23_moment_free/best_ema.pt|free_m23_moment_s0
+/home/tomsama/scratch/Discrete-poisson-diffusion-experiments/experiments/cifar/free/s1/m23_moment_free/best_ema.pt|free_m23_moment_s1
+/home/tomsama/scratch/Discrete-poisson-diffusion-experiments/experiments/cifar/free/s2/m23_moment_free/best_ema.pt|free_m23_moment_s2
+/home/tomsama/scratch/Discrete-poisson-diffusion-experiments/experiments/cifar/head_ablation/s0/r1_mean_continue/best_ema.pt|head_s0_r1
+/home/tomsama/scratch/Discrete-poisson-diffusion-experiments/experiments/cifar/head_ablation/s0/r2_frozen_m23/best_ema.pt|head_s0_r2
+/home/tomsama/scratch/Discrete-poisson-diffusion-experiments/experiments/cifar/head_ablation/s0/r3_joint/best_ema.pt|head_s0_r3

@@ -1,12 +1,13 @@
 import hashlib
 import json
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
 import torch
 
-_ROOT = Path(__file__).resolve().parents[1]
+_ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
@@ -46,6 +47,7 @@ def main():
     ref = Path(sys.argv[2])
     dataset = sys.argv[3]
     n = int(sys.argv[4]) if len(sys.argv) > 4 else 10000
+    steps_arg = int(sys.argv[5]) if len(sys.argv) > 5 else None
     ckpt = run / "best_ema.pt"
     if not ckpt.is_file():
         raise SystemExit(f"missing {ckpt}")
@@ -60,7 +62,7 @@ def main():
         raise SystemExit(f"not a ddpm checkpoint {ckpt}")
     lbd = float(spec["lbd"])
     power = float(spec["power"])
-    steps = int(spec["steps"])
+    steps = int(steps_arg if steps_arg is not None else spec["steps"])
     t_eps = 1e-4
     dest = run / "sched" / f"p{int(power)}_T{steps}"
     dest.mkdir(parents=True, exist_ok=True)
@@ -76,7 +78,9 @@ def main():
     model.load_state_dict(blob["ema"])
     model.eval()
     set_seed(0)
+    started = time.perf_counter()
     raw, snr = generate(model, lbd, steps, power, t_eps, n, device, 64)
+    sample_seconds = time.perf_counter() - started
     if not torch.isfinite(raw).all():
         raise RuntimeError("nonfinite ddpm terminal")
     u8 = (clip_image(raw) * 255.0).round().to(torch.uint8)
@@ -104,6 +108,9 @@ def main():
         "gamma_max": lbd,
         "p": power,
         "T": steps,
+        "actual_nfe": steps,
+        "sample_seconds": sample_seconds,
+        "training_steps": int(spec["steps"]),
         "n": int(n),
         "seed": 0,
         "snr_start": float(snr[0]),

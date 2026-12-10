@@ -15,6 +15,22 @@ from mpdm_kernel.sample import rollout
 from mpdm_kernel.spec import DENOISE_A, KERNELS, RUN
 
 
+def _stage_checkpoint(root, explicit=None):
+    """Use the highest finished moment stage. m3 is not required for Poisson or NB."""
+    if explicit is not None:
+        path = Path(explicit)
+        order = 3
+        if path.is_file():
+            blob = torch.load(path, map_location="cpu", weights_only=False)
+            order = int(blob.get("order", 3 if "m3" in path.name else 2 if "m2" in path.name else 1))
+        return path, ("poisson", "nb", "twopois")[: max(order, 1)]
+    for order, name in ((3, "checkpoint_m3.pt"), (2, "checkpoint_m2.pt"), (1, "checkpoint_m1.pt"), (1, "checkpoint_mean.pt")):
+        path = Path(root) / name
+        if path.is_file():
+            return path, ("poisson", "nb", "twopois")[:order]
+    return None, ()
+
+
 def _file_sha256(path):
     import hashlib
     digest = hashlib.sha256()
@@ -84,12 +100,12 @@ def evaluate_toy(adapter, device, clock):
     finite = np.random.default_rng(1235).poisson(100.0 * reference) / 100.0
     missing = []
     for seed in (0, 1, 2):
-        checkpoint = root / f"s{seed}" / "checkpoint_m3.pt"
-        if not checkpoint.is_file():
+        checkpoint, kernels = _stage_checkpoint(root / f"s{seed}")
+        if checkpoint is None:
             missing.append(int(seed))
             write_json(root / f"s{seed}" / "eval_status.json", {
                 "status": "blocked",
-                "reason": "missing_checkpoint_m3",
+                "reason": "missing_checkpoint",
                 "qualifies_for_main_result": False,
             })
             continue
@@ -97,7 +113,7 @@ def evaluate_toy(adapter, device, clock):
         model.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=False)["state_dict"])
         model.eval()
         for steps in (16, 32, 64, 128, 256, 512):
-            for kind in KERNELS:
+            for kind in kernels:
                 if clock.stop_now():
                     write_json(root / "eval_status.json", {"status": "deferred_walltime", "qualifies_for_main_result": False})
                     return "deferred_walltime"
@@ -139,7 +155,7 @@ def evaluate_toy(adapter, device, clock):
         write_json(root / "eval_status.json", {
             "status": "blocked",
             "missing_seeds": missing,
-            "reason": "missing_checkpoint_m3",
+            "reason": "missing_checkpoint",
             "qualifies_for_main_result": False,
         })
         return "blocked"
@@ -155,8 +171,8 @@ def evaluate_image(adapter, seed, device, clock, steps=(128,), root=None, checkp
         print({"eval_image": "missing_manifest"}, flush=True)
         return "blocked"
     root = DATA.parents[0] / adapter / f"s{seed}" if root is None else Path(root)
-    checkpoint = root / "checkpoint_m3.pt" if checkpoint_path is None else Path(checkpoint_path)
-    if not checkpoint.is_file():
+    checkpoint, kernels = _stage_checkpoint(root, checkpoint_path)
+    if checkpoint is None or not checkpoint.is_file():
         write_json(root / eval_dirname / "blocked.json", {
             "status": "blocked",
             "reason": "missing_checkpoint",
@@ -183,7 +199,7 @@ def evaluate_image(adapter, seed, device, clock, steps=(128,), root=None, checkp
     for exposure in DENOISE_A:
         observed = observations[f"test_a{int(exposure)}"]
         for number in steps:
-            for kind in KERNELS:
+            for kind in kernels:
                 if clock.stop_now():
                     return "deferred_walltime"
                 for readout in ("state", "last", "terminal"):

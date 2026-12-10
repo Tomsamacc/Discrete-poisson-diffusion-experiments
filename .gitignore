@@ -17,7 +17,10 @@ datasets/
 *.h5
 *.hdf5
 *.loom
+
+# generated tables stay local; keep task/config CSVs out of this blanket
 *.csv
+!extra_experiments/**/*criteria*.csv
 
 # trained runs, caches, and sampled outputs
 experiments/
@@ -26,77 +29,53 @@ runs/
 **/cache/
 **/.cache/
 test_exp/results/
-test_exp/write_nb_trunk_pdf.py
-test_exp/write_sweep1d_pdf.py
-test_exp/write_cifar_pdf.py
-test_exp/write_focus1d_pdf.py
-test_exp/write_focus_extra_pdf.py
-test_exp/write_1d_cifar_pdf.py
-test_exp/write_cifar_fid_pdf.py
-test_exp/write_prescreen1d_pdf.py
-test_exp/write_cifar_tier1_pdf.py
-test_exp/write_cifar_new_pdf.py
 test_exp/oracle/
 test_exp/quad/
 test_exp/unif/
 test_exp/sweep/
-test_exp/*.txt
 
-# samples / plots / logs / reports
+# samples / plots / logs / cluster leftovers
 *.png
 *.pdf
 *.log
 *.out
 *.jsonl
-*report*
-**/write_*pdf.py
-**/write_*report.py
-**/write_*.py
-
-# Cluster launchers and CCDB job leftovers stay on this machine.
-/cluster_jobs/
-*.sbatch
-**/*.sbatch
-slurm-*
 *.err
+slurm-*
 login-download*
 
-# Root shims and task lists. The runnable modules are under extra_experiments/.
+# Cluster launchers are tracked; only ignore live Slurm stdout leftovers above.
+# Root shims duplicate modules under extra_experiments/.
 /bench/
 /count_round/
 /count_stability/
-cifar/lowsnr_401.py
-cifar/mean_invariance.py
-cifar/ddpm_fid.py
-cifar/fid_gap_tasks.txt
-cifar/lowsnr_401_tasks.txt
-extra_experiments/cifar/*.txt
 
 # keep code-side json out of runs; generated dumps
 **/args.json
 **/sample_args.json
 **/metrics.txt
-
-# env / editor
-.env
-.DS_Store
-.idea/
-.vscode/
-*.swp
-
-# downloaded blobs and result sidecars outside runs/
-*.gz
-*.bin
 **/completed.json
 **/failure.json
 **/metrics.json
 **/summary.json
 **/gate.json
 **/chosen_lr.json
-**/*_tasks.txt
 
-# reports and local notes
+# env / editor / secrets
+.env
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# downloaded blobs outside runs/
+*.gz
+*.bin
+
+# local notes / generated report dumps
 cursor_bug_fix.md
-**/*Report*
+**/*Report*.txt
 **/*report*.txt
-**/*Plan*
+**/*Plan*.txt
+**/write_*pdf.py
+**/write_*report.py

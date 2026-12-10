@@ -62,7 +62,7 @@ def main():
                 for adapter in ("A", "B"):
                     _require_success(evaluate_toy(adapter, device, clock))
             else:
-                _require_success(evaluate_image(args.adapter, int(args.seed), device, clock, steps=(32, 64, 128, 256, 512)))
+                _require_success(evaluate_image(args.adapter, int(args.seed), device, clock, steps=(32, 64, 128)))
             return
         from mpdm_kernel.prepare_brainweb import DATA
         from mpdm_kernel.train import train_image, train_mean_only

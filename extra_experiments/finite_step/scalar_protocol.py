@@ -56,10 +56,8 @@ class ScalarNet(torch.nn.Module):
         )
         self.head1 = torch.nn.Linear(128, 1)
         self.head2 = torch.nn.Linear(128, 1)
-        for module in self.modules():
-            if isinstance(module, torch.nn.Linear):
-                torch.nn.init.zeros_(module.weight)
-                torch.nn.init.zeros_(module.bias)
+        torch.nn.init.zeros_(self.head1.weight)
+        torch.nn.init.zeros_(self.head2.weight)
         mean_ratio = min(max(mean / self.upper, 1e-6), 1 - 1e-6)
         span = mean * (self.upper - mean)
         var_ratio = 0.5 if span <= 0 else min(max(variance / span, 1e-6), 1 - 1e-6)
@@ -234,6 +232,9 @@ def nb_logpmf(k, h, mean, variance):
 
 
 def positive_part(log_ratio):
+    log_ratio = np.asarray(log_ratio, dtype=np.float64)
+    if not np.all(np.isfinite(log_ratio) | np.isneginf(log_ratio)):
+        raise FloatingPointError("nonfinite learned likelihood")
     out = np.zeros_like(log_ratio)
     mask = log_ratio < 0
     out[mask] = -np.expm1(log_ratio[mask])
@@ -286,6 +287,10 @@ def evaluate_budget(model, spec, seed, schedule, steps, lam, role):
     for gamma, gap in zip(gammas, gaps):
         k = rng.poisson(gap * latent)
         learned_mean, learned_var, raw1, raw2 = predict_np(model, z, np.full(EVAL_PATHS, gamma))
+        if not np.all(np.isfinite(learned_mean) & np.isfinite(learned_var) & np.isfinite(raw1) & np.isfinite(raw2)):
+            raise FloatingPointError("nonfinite learned moment")
+        if np.any(learned_mean <= 0) or np.any(learned_var < 0):
+            raise FloatingPointError("illegal learned moment")
         saturated += int(((np.abs(raw1) > 8) | (np.abs(raw2) > 8)).sum())
         post_mean, post_var, post_second = posterior_moments(z, gamma, atoms, weights)
         mean_abs += float(np.mean(np.abs(learned_mean - post_mean)))
@@ -326,7 +331,8 @@ def evaluate_budget(model, spec, seed, schedule, steps, lam, role):
             "path_tv": float(statistic.mean()),
             "gain_vs_shared_poisson": float(gain.mean()),
             "paired_difference_std": float(gain.std(ddof=1)),
-            "forwards_per_path": 1 + (shifted_queries / visits if name == "shifted" else 0),
+            "forwards_per_step": 1 + (shifted_queries / visits if name == "shifted" else 0),
+            "forwards_per_path": steps + (shifted_queries // EVAL_PATHS if name == "shifted" else 0),
             "shifted_projection_fraction": (projections / shifted_queries) if name == "shifted" and shifted_queries else 0.0,
             "gamma0_shifted_protocol": "marginal prior variance; adjacent-count identity is not queried at gamma=0",
             "constant_cv_lambda": lam,
